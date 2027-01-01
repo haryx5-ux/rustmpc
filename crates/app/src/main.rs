@@ -1,0 +1,3553 @@
+// RustMPC — sleek Windows media player with MPC-class efficiency.
+// Stage 3: libmpv (wid/D3D11/d3d11va) + native Direct2D overlay strips.
+#![windows_subsystem = "windows"]
+
+mod overlay;
+mod playlist;
+mod settings;
+mod ui;
+mod win;
+
+use overlay::Overlay;
+use playlist::Item;
+use rustmpc_engine::{Event, HwMode, MediaInfo, Player};
+use settings::Settings;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::time::Instant;
+use ui::{Action, Control, Layout, Panel, Popup, PopupModel, RowKind, Snapshot};
+use win::*;
+
+static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
+
+const MEDIA_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "mp3", "flac", "wav", "ogg", "m4a", "aac",
+    "opus", "ts", "m2ts", "wmv", "flv", "mpg", "mpeg", "3gp", "wma",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    Seek,
+    Volume,
+}
+
+struct Osd {
+    label: String,
+    frac: Option<f32>,
+    volume: bool,
+    at: Instant,
+}
+
+struct PopupView {
+    model: PopupModel,
+    content_h: f32,
+    scroll_max: f32,
+    // window rect in logical client coordinates
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+pub struct App {
+    settings: Settings,
+    player: Option<Player>,
+    overlay: Option<Overlay>,
+    main_wnd: HWND,
+    video_wnd: HWND,
+    top_wnd: HWND,
+    bottom_wnd: HWND,
+    popup_wnd: HWND,
+    /// Second popup surface: playlist context menu, floats over the
+    /// playlist panel instead of replacing it.
+    popup2_wnd: HWND,
+    orig_video_proc: Option<WndProc>,
+    playlist: Vec<Item>,
+    pl_selected: Vec<bool>,
+    pl_anchor: usize,
+    pl_menu_pos: (f32, f32),
+    /// 0 off, 1 repeat playlist, 2 repeat one, 3 shuffle.
+    repeat_mode: u8,
+    playlist_path: Option<PathBuf>,
+    menu_pos: (f32, f32),
+    eof_handled: bool,
+    overlay_state: i8,
+    pl_show_durations: bool,
+    pl_hide_missing: bool,
+    playlist_name: String,
+    pending_subtitle: Option<PathBuf>,
+    pl_props: Option<usize>,
+    index: usize,
+    idle: bool,
+    info: MediaInfo,
+    popup: Option<Popup>,
+    scroll: f32,
+    popup_view: Option<PopupView>,
+    /// Context menu over the playlist panel (PlaylistMenu/Sort/Options);
+    /// `popup` stays Playlist so the panel keeps painting underneath.
+    pl_menu: Option<Popup>,
+    pl_menu_scroll: f32,
+    pl_menu_view: Option<PopupView>,
+    layout: Option<Layout>,
+    w_log: f32,
+    hover: Option<Control>,
+    pressed: Option<Control>,
+    press_strip: u8,
+    drag: Option<Drag>,
+    drag_frac: Option<f32>,
+    hover_seek: Option<f32>,
+    hover_since: Instant,
+    tip_shown: bool,
+    hover_cursor: u8,
+    last_seek_send: Instant,
+    controls_visible: bool,
+    force_hide_controls: bool,
+    force_show_controls: bool,
+    last_mouse_move: Instant,
+    last_cursor: Point,
+    fullscreen: bool,
+    saved_rect: Rect,
+    osd: Option<Osd>,
+    mirrored: bool,
+    on_top: bool,
+    skip: Option<(f64, Instant)>,
+    needs_repaint: bool,
+    idle_open_hover: bool,
+    last_cw: i32,
+    last_ch: i32,
+    last_scale: f32,
+    tick_count: u64,
+    started: Instant,
+    quit_after_secs: u64,
+    stats_log: Option<std::fs::File>,
+    pending_single_click: Option<Instant>,
+    load_time: Instant,
+    capture_path: Option<String>,
+    capture_delay_ms: u64,
+    capture_done: bool,
+    capture_stage: u8,
+    debug_mode: Option<String>,
+    selftest: bool,
+    selftest_step: usize,
+    st_muted0: bool,
+}
+
+impl App {
+    fn player(&self) -> &Player {
+        self.player.as_ref().expect("player")
+    }
+    fn player_mut(&mut self) -> &mut Player {
+        self.player.as_mut().expect("player")
+    }
+
+    fn is_music(&self) -> bool {
+        !self.idle && self.info.video_codec.is_empty() && !self.info.audio_codec.is_empty()
+    }
+
+    fn toast(&mut self, text: String) {
+        self.osd = Some(Osd { label: text, frac: None, volume: false, at: Instant::now() });
+        self.show_controls();
+        self.needs_repaint = true;
+    }
+
+    fn volume_osd(&mut self) {
+        let p = self.player();
+        let muted = p.muted();
+        let vol = p.volume();
+        let label = if muted { "Muted".to_string() } else { format!("{}%", vol.round() as i32) };
+        let frac = if muted { 0.0 } else { (vol / ui::VOL_MAX).clamp(0.0, 1.0) as f32 };
+        self.osd = Some(Osd { label, frac: Some(frac), volume: true, at: Instant::now() });
+        self.show_controls();
+        self.needs_repaint = true;
+    }
+
+    fn show_controls(&mut self) {
+        self.last_mouse_move = Instant::now();
+        if !self.controls_visible {
+            self.controls_visible = true;
+            self.needs_repaint = true;
+        }
+    }
+
+    fn hide_controls(&mut self) {
+        if self.controls_visible
+            && !self.idle
+            && self.popup.is_none()
+            && self.drag.is_none()
+        {
+            self.controls_visible = false;
+            self.pressed = None;
+            self.hover = None;
+            self.hover_seek = None;
+            self.tip_shown = false;
+            unsafe {
+                ShowWindow(self.top_wnd, SW_HIDE);
+                ShowWindow(self.bottom_wnd, SW_HIDE);
+                ShowWindow(self.popup_wnd, SW_HIDE);
+                ShowWindow(self.popup2_wnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Reposition / resize the strip windows and repaint when geometry changed.
+    fn layout(&mut self) {
+        unsafe {
+            let mut rc = Rect::default();
+            GetClientRect(self.main_wnd, &mut rc);
+            let (cw, ch) = (rc.w().max(1), rc.h().max(1));
+            MoveWindow(self.video_wnd, 0, 0, cw, ch, 1);
+            let scale = self.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            let top_h = (ui::TOP_STRIP_H * scale).round() as i32;
+            let bot_h = (ui::BOTTOM_H * scale).round() as i32;
+            if IsIconic(self.main_wnd) != 0 {
+                ShowWindow(self.top_wnd, SW_HIDE);
+                ShowWindow(self.bottom_wnd, SW_HIDE);
+                ShowWindow(self.popup_wnd, SW_HIDE);
+                ShowWindow(self.popup2_wnd, SW_HIDE);
+                return;
+            }
+            let mut origin = Point { x: 0, y: 0 };
+            ClientToScreen(self.main_wnd, &mut origin);
+            let size_changed = cw != self.last_cw || ch != self.last_ch || (scale - self.last_scale).abs() > 1e-4;
+            self.last_cw = cw;
+            self.last_ch = ch;
+            self.last_scale = scale;
+            if !size_changed {
+                // Same geometry: just move the strips along with the window.
+                SetWindowPos(self.top_wnd, std::ptr::null_mut(), origin.x, origin.y, cw, top_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                SetWindowPos(self.bottom_wnd, std::ptr::null_mut(), origin.x, origin.y + ch - bot_h, cw, bot_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                if let Some(pv) = &self.popup_view {
+                    let px = origin.x + (pv.x * scale).round() as i32;
+                    let py = origin.y + (pv.y * scale).round() as i32;
+                    let pw = (pv.w * scale).round() as i32;
+                    let ph = (pv.h * scale).round() as i32;
+                    SetWindowPos(self.popup_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if let Some(pv) = &self.pl_menu_view {
+                    let px = origin.x + (pv.x * scale).round() as i32;
+                    let py = origin.y + (pv.y * scale).round() as i32;
+                    let pw = (pv.w * scale).round() as i32;
+                    let ph = (pv.h * scale).round() as i32;
+                    SetWindowPos(self.popup2_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if self.controls_visible {
+                    self.flush();
+                }
+            } else {
+                self.w_log = cw as f32 / scale;
+                if self.idle {
+                    InvalidateRect(self.main_wnd, std::ptr::null(), 0);
+                }
+                if self.controls_visible {
+                    self.needs_repaint = true;
+                    self.flush();
+                }
+            }
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        unsafe {
+            if self.fullscreen {
+                SetWindowLongPtrW(self.main_wnd, GWL_STYLE, (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE) as isize);
+                let r = self.saved_rect;
+                SetWindowPos(self.main_wnd, std::ptr::null_mut(), r.left, r.top, r.w(), r.h(), SWP_NOZORDER | SWP_FRAMECHANGED);
+                self.fullscreen = false;
+            } else {
+                GetWindowRect(self.main_wnd, &mut self.saved_rect);
+                let mon = monitor_rect(self.main_wnd);
+                SetWindowLongPtrW(self.main_wnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE) as isize);
+                SetWindowPos(self.main_wnd, std::ptr::null_mut(), mon.left, mon.top, mon.w(), mon.h(), SWP_NOZORDER | SWP_FRAMECHANGED);
+                self.fullscreen = true;
+            }
+        }
+        self.layout();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn set_title(&self) {
+        let title = if self.idle {
+            "RustMPC".to_string()
+        } else if let Some(item) = self.playlist.get(self.index) {
+            let name = item.name();
+            format!("{name} — RustMPC")
+        } else {
+            "RustMPC".into()
+        };
+        unsafe { SetWindowTextW(self.main_wnd, wide(&title).as_ptr()) };
+    }
+
+    fn play_current(&mut self) {
+        self.eof_handled = false;
+        self.play_current_dir(1);
+    }
+
+    /// Play playlist[index], skipping missing files in `dir` direction.
+    fn play_current_dir(&mut self, dir: i32) {
+        if self.playlist.is_empty() {
+            return;
+        }
+        let mut idx = self.index.min(self.playlist.len() - 1);
+        let mut skipped = 0usize;
+        while !self.playlist[idx].exists() {
+            skipped += 1;
+            if dir >= 0 {
+                if idx + 1 < self.playlist.len() {
+                    idx += 1;
+                } else if let Some(first) = self.playlist.iter().position(|i| i.exists()) {
+                    idx = first;
+                    break;
+                } else {
+                    break;
+                }
+            } else if idx > 0 {
+                idx -= 1;
+            } else if let Some(last) = self.playlist.iter().rposition(|i| i.exists()) {
+                idx = last;
+                break;
+            } else {
+                break;
+            }
+            if skipped > self.playlist.len() {
+                break;
+            }
+        }
+        if !self.playlist[idx].exists() {
+            self.toast("No playable files in playlist (all missing)".into());
+            self.go_idle();
+            return;
+        }
+        if skipped > 0 {
+            self.toast(format!("Skipped {skipped} missing file(s)"));
+        }
+        self.index = idx;
+        let item = self.playlist[idx].clone();
+        self.idle = false;
+        self.load_time = Instant::now();
+        self.info = MediaInfo::default();
+        self.layout = None;
+        self.pending_subtitle = item.subtitle.clone().filter(|s| s.exists());
+        unsafe { ShowWindow(self.video_wnd, SW_SHOW) };
+        self.player_mut().load_file(&item.path.to_string_lossy());
+        if let Some(parent) = item.path.parent() {
+            self.settings.last_folder = parent.to_string_lossy().into_owned();
+        }
+        self.set_title();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    /// Expand paths (media, folders, playlist files) into playlist items.
+    fn expand_paths(paths: Vec<PathBuf>) -> (Vec<Item>, Option<String>, Option<PathBuf>) {
+        let mut items: Vec<Item> = Vec::new();
+        let mut source_name: Option<String> = None;
+        let mut source_path: Option<PathBuf> = None;
+        for p in paths {
+            if p.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(&p) {
+                    let mut inner: Vec<PathBuf> =
+                        entries.flatten().map(|e| e.path()).filter(|f| is_media(f)).collect();
+                    inner.sort();
+                    items.extend(inner.into_iter().map(Item::new));
+                }
+            } else if playlist::is_playlist_file(&p) {
+                let loaded = playlist::load(&p);
+                if source_name.is_none() {
+                    source_name = p.file_stem().map(|n| n.to_string_lossy().into_owned());
+                    source_path = Some(p.clone());
+                }
+                items.extend(loaded);
+            } else if is_media(&p) {
+                items.push(Item::new(p));
+            }
+        }
+        (items, source_name, source_path)
+    }
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
+        let (items, source_name, source_path) = Self::expand_paths(paths);
+        if items.is_empty() {
+            self.toast("No playable media found".into());
+            self.flush();
+            return;
+        }
+        self.playlist_name = source_name.unwrap_or_default();
+        self.playlist_path = source_path;
+        if items.len() == 1 && self.playlist_name.is_empty() {
+            let file = items[0].path.clone();
+            if let Some(parent) = file.parent() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    let mut siblings: Vec<PathBuf> =
+                        entries.flatten().map(|e| e.path()).filter(|f| is_media(f)).collect();
+                    siblings.sort();
+                    if let Some(pos) = siblings.iter().position(|f| f == &file) {
+                        self.playlist = siblings.into_iter().map(Item::new).collect();
+                        self.index = pos;
+                        self.sync_selection();
+                        self.play_current();
+                        return;
+                    }
+                }
+            }
+        }
+        self.playlist = items;
+        self.index = 0;
+        self.sync_selection();
+        self.play_current();
+    }
+
+    /// Append paths to the playlist without interrupting playback.
+    fn add_paths(&mut self, paths: Vec<PathBuf>) -> usize {
+        let (items, _, _) = Self::expand_paths(paths);
+        let n = items.len();
+        if n == 0 {
+            return 0;
+        }
+        let was_empty = self.playlist.is_empty();
+        self.playlist.extend(items);
+        self.sync_selection();
+        if was_empty || self.idle {
+            self.index = self.playlist.len() - n;
+            self.play_current();
+        }
+        self.needs_repaint = true;
+        n
+    }
+
+    fn sync_selection(&mut self) {
+        self.pl_selected.resize(self.playlist.len(), false);
+        if self.pl_anchor >= self.playlist.len() {
+            self.pl_anchor = self.index.min(self.playlist.len().saturating_sub(1));
+        }
+    }
+    fn next(&mut self) {
+        if self.repeat_mode == 3 && self.playlist.len() > 1 {
+            self.index = self.random_index();
+            self.play_current();
+        } else if self.index + 1 < self.playlist.len() {
+            self.index += 1;
+            self.play_current();
+        }
+    }
+    fn random_index(&self) -> usize {
+        let n = self.playlist.len();
+        if n <= 1 {
+            return 0;
+        }
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e3779b97f4a7c15);
+        let mut x = seed ^ (self.index as u64).wrapping_mul(0x2545F4914F6CDD1D);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let mut idx = (x % n as u64) as usize;
+        if idx == self.index {
+            idx = (idx + 1) % n;
+        }
+        idx
+    }
+    /// Current file finished: advance per repeat mode. Called from the
+    /// END_FILE event and from tick polling eof-reached (keep-open=yes
+    /// suppresses END_FILE, so polling is the reliable path).
+    fn advance_eof(&mut self) {
+        if self.repeat_mode == 3 && self.playlist.len() > 1 {
+            self.index = self.random_index();
+            self.play_current();
+        } else if self.index + 1 < self.playlist.len() {
+            self.next();
+        } else if self.repeat_mode == 1 && !self.playlist.is_empty() {
+            self.index = 0;
+            self.play_current();
+        } else {
+            self.show_controls();
+            self.needs_repaint = true;
+        }
+    }
+    fn prev(&mut self) {
+        if self.index > 0 {
+            self.index -= 1;
+            self.play_current_dir(-1);
+        }
+    }
+
+    fn go_idle(&mut self) {
+        self.idle = true;
+        self.popup = None;
+        self.popup_view = None;
+        self.pl_menu = None;
+        self.pl_menu_view = None;
+        self.scroll = 0.0;
+        self.layout = None;
+        self.drag = None;
+        self.drag_frac = None;
+        self.hover_seek = None;
+        if matches!(self.hover, Some(Control::PopupRow(_))) {
+            self.hover = None;
+        }
+        self.info = MediaInfo::default();
+        unsafe {
+            ShowWindow(self.video_wnd, SW_HIDE);
+            ShowWindow(self.bottom_wnd, SW_HIDE);
+            ShowWindow(self.popup_wnd, SW_HIDE);
+            ShowWindow(self.popup2_wnd, SW_HIDE);
+            InvalidateRect(self.main_wnd, std::ptr::null(), 0);
+        }
+        self.set_title();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn toggle_popup(&mut self, p: Popup) {
+        self.close_pl_menu();
+        if self.popup == Some(p) {
+            self.close_popup();
+        } else {
+            self.popup = Some(p);
+            self.scroll = 0.0;
+            if matches!(self.hover, Some(Control::PopupRow(_))) {
+                self.hover = None;
+            }
+            self.needs_repaint = true;
+            self.show_controls();
+        }
+    }
+
+    fn close_popup(&mut self) {
+        self.close_pl_menu();
+        if self.popup.take().is_some() {
+            self.scroll = 0.0;
+            if matches!(self.hover, Some(Control::PopupRow(_))) {
+                self.hover = None;
+                self.hover_cursor = 0;
+            }
+            self.needs_repaint = true;
+        }
+    }
+
+    /// Close just the playlist context menu; the panel stays open.
+    fn close_pl_menu(&mut self) {
+        if self.pl_menu.take().is_some() {
+            self.pl_menu_view = None;
+            self.pl_menu_scroll = 0.0;
+            if matches!(self.hover, Some(Control::PopupRow(_))) {
+                self.hover = None;
+                self.hover_cursor = 0;
+            }
+            self.needs_repaint = true;
+        }
+    }
+
+    fn apply_on_top(&mut self) {
+        let after: HWND = if self.on_top { (-1isize) as HWND } else { (-2isize) as HWND }; // TOPMOST / NOTOPMOST
+        unsafe {
+            for w in [self.main_wnd, self.top_wnd, self.bottom_wnd, self.popup_wnd] {
+                SetWindowPos(w, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::PlayPause => {
+                if self.idle {
+                    if !self.playlist.is_empty() {
+                        self.play_current();
+                    }
+                } else if self.player().eof_reached() {
+                    self.player().seek_abs(0.0);
+                    self.player().set_pause(false);
+                } else {
+                    self.player().toggle_pause();
+                }
+            }
+            Action::Stop => {
+                self.player().stop();
+                self.go_idle();
+            }
+            Action::Prev => self.prev(),
+            Action::Next => self.next(),
+            Action::SeekAbs(t) => {
+                if !self.idle {
+                    self.player().seek_abs(t);
+                }
+            }
+            Action::SetVolume(v) => {
+                self.player().set_volume(v);
+                if self.player().muted() {
+                    self.player().set_mute(false);
+                }
+                self.settings.volume = v;
+                self.settings.muted = false;
+                self.volume_osd();
+            }
+            Action::ToggleMute => {
+                let m = !self.player().muted();
+                self.player().set_mute(m);
+                self.settings.muted = m;
+                self.volume_osd();
+            }
+            Action::SetSpeed(s) => {
+                self.player().set_speed(s);
+                self.settings.speed = s;
+                let label = ui::SPEEDS
+                    .iter()
+                    .find(|(v, _)| (*v - s).abs() < 0.001)
+                    .map(|(_, l)| *l)
+                    .map(|l| l.to_string())
+                    .unwrap_or_else(|| format!("{s}\u{d7}"));
+                self.toast(format!("Speed {label}"));
+            }
+            Action::SelectAudio(id) => {
+                self.player().select_audio(id);
+                self.info = self.player().media_info();
+            }
+            Action::SelectSub(id) => {
+                self.player().select_sub(id);
+                self.settings.subtitles_on = id.is_some();
+                self.info = self.player().media_info();
+            }
+            Action::ToggleSubtitles => {
+                let any = self.info.tracks.iter().any(|t| t.kind == "sub" && t.selected);
+                if any {
+                    self.handle_action(Action::SelectSub(None));
+                    self.toast("Subtitles off".into());
+                } else if let Some(t) = self.info.tracks.iter().find(|t| t.kind == "sub") {
+                    let id = t.id;
+                    self.handle_action(Action::SelectSub(Some(id)));
+                    self.toast("Subtitles on".into());
+                } else {
+                    self.toast("No subtitles".into());
+                }
+            }
+            Action::Minimize => unsafe {
+                if self.fullscreen {
+                    self.toggle_fullscreen();
+                }
+                ShowWindow(self.main_wnd, SW_MINIMIZE);
+            },
+            Action::MaximizeToggle => unsafe {
+                if self.fullscreen {
+                    self.toggle_fullscreen();
+                } else if IsZoomed(self.main_wnd) != 0 {
+                    ShowWindow(self.main_wnd, SW_RESTORE);
+                } else {
+                    ShowWindow(self.main_wnd, SW_MAXIMIZE);
+                }
+                self.layout();
+            },
+            Action::Close => unsafe { PostQuitMessage(0) },
+            Action::SetHwMode(mode) => {
+                self.player_mut().set_hw_mode(mode);
+                self.settings.hwdec = mode.as_str().into();
+                self.toast(format!("Decoding: {}", mode.label()));
+            }
+            Action::Aspect(v) => self.player().set_aspect_override(&v),
+            Action::Rotate => {
+                self.player().rotate_by(90);
+                self.toast(format!("Rotate {}°", self.player().rotate_deg()));
+            }
+            Action::RotateBack => {
+                self.player().rotate_by(-90);
+                self.toast(format!("Rotate {}°", self.player().rotate_deg()));
+            }
+            Action::ToggleLoop => {
+                self.repeat_mode = (self.repeat_mode + 1) % 4;
+                self.player().set_loop_file(self.repeat_mode == 2);
+                self.toast(match self.repeat_mode {
+                    1 => "Repeat playlist".into(),
+                    2 => "Repeat one".into(),
+                    3 => "Shuffle".into(),
+                    _ => "Repeat off".into(),
+                });
+            }
+            Action::OpenSub(which) => {
+                self.popup = Some(Popup::SubMenu(which));
+                self.scroll = 0.0;
+            }
+            Action::BackToMenu => {
+                self.popup = Some(Popup::Menu);
+                self.scroll = 0.0;
+            }
+            Action::CycleScrollSeek => {
+                let cur = self.settings.scroll_seek_secs;
+                self.settings.scroll_seek_secs = if cur < 7.5 { 10.0 } else if cur < 12.5 { 15.0 } else if cur < 22.5 { 30.0 } else if cur < 45.0 { 60.0 } else { 5.0 };
+                self.settings.save();
+                self.toast(format!("Scroll seek: {}s", self.settings.scroll_seek_secs as i64));
+            }
+            Action::OpenFolder => {
+                self.needs_repaint = true;
+                self.flush();
+                if let Some(folder) = open_folder_dialog(self.main_wnd) {
+                    self.open_paths(vec![PathBuf::from(folder)]);
+                }
+            }
+            Action::ToggleMirror => {
+                self.mirrored = !self.mirrored;
+                self.player().set_mirror(self.mirrored);
+                self.toast(if self.mirrored { "Mirror on".into() } else { "Mirror off".into() });
+            }
+            Action::ToggleOnTop => {
+                self.on_top = !self.on_top;
+                self.apply_on_top();
+                self.toast(if self.on_top { "Always on top".into() } else { "Always on top off".into() });
+            }
+            Action::Screenshot => {
+                self.player().screenshot();
+                self.toast("Screenshot saved".into());
+            }
+            Action::OpenFile => {
+                self.needs_repaint = true;
+                self.flush();
+                let files = open_file_dialog(self.main_wnd, &self.settings.last_folder);
+                if !files.is_empty() {
+                    self.open_paths(files.into_iter().map(PathBuf::from).collect());
+                }
+            }
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::SubDelay(d) => {
+                let v = self.player().sub_delay() + d;
+                self.player().set_sub_delay(v);
+                self.toast(format!("Subtitle delay {v:+.1}s"));
+            }
+            Action::AudioDelay(d) => {
+                let v = self.player().audio_delay() + d;
+                self.player().set_audio_delay(v);
+                self.toast(format!("Audio delay {v:+.1}s"));
+            }
+            Action::FrameStep => {
+                self.player().set_pause(true);
+                self.player().frame_step();
+            }
+            Action::FrameBack => {
+                self.player().set_pause(true);
+                self.player().frame_back_step();
+            }
+            Action::OpenPanel(p) => {
+                self.popup = Some(Popup::Panel(p));
+                self.scroll = 0.0;
+                if matches!(self.hover, Some(Control::PopupRow(_))) {
+                    self.hover = None;
+                }
+            }
+            Action::TogglePlaylist => self.toggle_playlist(),
+            Action::PlPlay(i) => {
+                if i < self.playlist.len() {
+                    self.index = i;
+                    self.select_only(i);
+                    self.play_current();
+                }
+            }
+            Action::PlAddFiles => self.pl_add_files(),
+            Action::PlShuffle => self.pl_shuffle(),
+            Action::PlSort(code) => self.pl_sort(code),
+            Action::PlCopy => self.pl_copy(),
+            Action::PlPaste => self.pl_paste(),
+            Action::PlSelectAll => {
+                for s in self.pl_selected.iter_mut() { *s = true; }
+            }
+            Action::PlRemove => self.pl_remove(),
+            Action::PlMove(dir) => self.pl_move(dir),
+            Action::PlSaveAs => self.pl_save_as(),
+            Action::PlSaveThumbnail => self.pl_save_thumbnail(),
+            Action::PlExplore => self.pl_explore(),
+            Action::PlProperties => {
+                self.pl_props = self.first_selected().or(Some(self.index));
+                self.popup = Some(Popup::PlaylistProps);
+                self.scroll = 0.0;
+            }
+            Action::PlSubMenu(which) => {
+                // Always on the popup2 surface over the panel, whether
+                // reached from the context menu or the panel header.
+                // `popup` stays Playlist so the panel never disappears.
+                self.pl_menu = Some(if which == 0 { Popup::PlaylistSort } else { Popup::PlaylistOptions });
+                self.pl_menu_scroll = 0.0;
+            }
+            Action::PlOption(code) => match code {
+                0 => {
+                    self.repeat_mode = if self.repeat_mode == 1 { 0 } else { 1 };
+                    self.player().set_loop_file(false);
+                    self.toast(if self.repeat_mode == 1 { "Repeat playlist on".into() } else { "Repeat playlist off".into() });
+                }
+                1 => self.pl_show_durations = !self.pl_show_durations,
+                _ => self.pl_hide_missing = !self.pl_hide_missing,
+            },
+            Action::PlSave => self.pl_save(),
+            Action::PlAddFolder => self.pl_add_folder(),
+            Action::PlClear => {
+                self.playlist.clear();
+                self.pl_selected.clear();
+                self.index = 0;
+                self.playlist_name.clear();
+                self.player().stop();
+                self.go_idle();
+                self.popup = Some(Popup::Playlist);
+            }
+            Action::PlBack => {
+                self.popup = Some(Popup::Playlist);
+            }
+        }
+        self.needs_repaint = true;
+    }
+
+    // ── Playlist panel ────────────────────────────────────────────────────
+
+    fn toggle_playlist(&mut self) {
+        if self.popup == Some(Popup::Playlist) {
+            self.close_popup();
+        } else {
+            self.popup = Some(Popup::Playlist);
+            self.sync_selection();
+            if !self.pl_selected.iter().any(|s| *s) && !self.playlist.is_empty() {
+                let i = self.index.min(self.playlist.len() - 1);
+                self.pl_selected[i] = true;
+                self.pl_anchor = i;
+            }
+            let header = 36.0 + 26.0 + 30.0 * 3.0 + 9.0;
+            self.scroll = (header + self.index as f32 * 34.0 - 180.0).max(0.0);
+            self.show_controls();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn select_only(&mut self, i: usize) {
+        self.sync_selection();
+        for s in self.pl_selected.iter_mut() { *s = false; }
+        if i < self.pl_selected.len() { self.pl_selected[i] = true; }
+        self.pl_anchor = i;
+    }
+
+    fn first_selected(&self) -> Option<usize> {
+        self.pl_selected.iter().position(|s| *s)
+    }
+
+    fn selected_or_current(&self) -> Vec<usize> {
+        let sel: Vec<usize> = self.pl_selected.iter().enumerate().filter(|(_, s)| **s).map(|(i, _)| i).collect();
+        if sel.is_empty() && !self.playlist.is_empty() {
+            vec![self.index.min(self.playlist.len() - 1)]
+        } else {
+            sel
+        }
+    }
+
+    fn pl_add_files(&mut self) {
+        self.needs_repaint = true;
+        self.flush();
+        let files = open_file_dialog(self.main_wnd, &self.settings.last_folder);
+        if !files.is_empty() {
+            let n = self.add_paths(files.into_iter().map(PathBuf::from).collect());
+            self.toast(format!("Added {n} item(s)"));
+        }
+        self.popup = Some(Popup::Playlist);
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pl_shuffle(&mut self) {
+        let n = self.playlist.len();
+        if n < 2 { return; }
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B97F4A7C15) | 1;
+        for i in (1..n).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let j = (seed % (i as u64 + 1)) as usize;
+            order.swap(i, j);
+        }
+        self.reorder(order);
+        self.toast("Playlist shuffled".into());
+    }
+
+    fn pl_sort(&mut self, code: u8) {
+        let n = self.playlist.len();
+        if n < 2 {
+            self.popup = Some(Popup::Playlist);
+            return;
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        match code {
+            0 => order.sort_by_key(|&i| self.playlist[i].name().to_ascii_lowercase()),
+            1 => order.sort_by_key(|&i| self.playlist[i].path.to_string_lossy().to_ascii_lowercase()),
+            2 => order.sort_by_key(|&i| self.playlist[i].duration_ms.unwrap_or(u64::MAX)),
+            3 => order.sort_by_key(|&i| self.playlist[i].path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()),
+            _ => order.reverse(),
+        }
+        self.reorder(order);
+        self.popup = Some(Popup::Playlist);
+        self.toast("Playlist sorted".into());
+    }
+
+    fn reorder(&mut self, order: Vec<usize>) {
+        let old_index = self.index;
+        let old_sel = self.pl_selected.clone();
+        self.playlist = order.iter().map(|&i| self.playlist[i].clone()).collect();
+        self.pl_selected = order.iter().map(|&i| old_sel.get(i).copied().unwrap_or(false)).collect();
+        self.index = order.iter().position(|&i| i == old_index).unwrap_or(0);
+        self.pl_anchor = self.index;
+        self.needs_repaint = true;
+    }
+
+    fn pl_copy(&mut self) {
+        let paths: Vec<String> = self.selected_or_current().iter().filter_map(|&i| self.playlist.get(i)).map(|it| it.path.to_string_lossy().into_owned()).collect();
+        if clipboard_copy_files(self.main_wnd, &paths) {
+            self.toast(format!("Copied {} item(s)", paths.len()));
+        }
+        self.popup = Some(Popup::Playlist);
+    }
+
+    fn pl_paste(&mut self) {
+        let paths = clipboard_paste_paths(self.main_wnd);
+        if paths.is_empty() {
+            self.toast("Clipboard has no files".into());
+        } else {
+            let n = self.add_paths(paths.into_iter().map(PathBuf::from).collect());
+            self.toast(format!("Pasted {n} item(s)"));
+        }
+        self.popup = Some(Popup::Playlist);
+    }
+
+    fn pl_remove(&mut self) {
+        let sel = self.selected_or_current();
+        if sel.is_empty() { return; }
+        let removed_current = sel.contains(&self.index);
+        let first_removed = *sel.iter().min().unwrap_or(&0);
+        let mut kept: Vec<Item> = Vec::new();
+        for (i, item) in self.playlist.iter().enumerate() {
+            if !sel.contains(&i) { kept.push(item.clone()); }
+        }
+        let removed_before = sel.iter().filter(|&&i| i < self.index).count();
+        self.playlist = kept;
+        self.pl_selected = vec![false; self.playlist.len()];
+        if self.playlist.is_empty() {
+            self.index = 0;
+            self.player().stop();
+            self.go_idle();
+            self.popup = Some(Popup::Playlist);
+        } else if removed_current {
+            self.index = first_removed.min(self.playlist.len() - 1);
+            self.select_only(self.index);
+            if !self.idle { self.play_current(); }
+        } else {
+            self.index -= removed_before;
+            self.select_only(self.index.min(self.playlist.len() - 1));
+        }
+        self.toast(format!("Removed {} item(s)", sel.len()));
+        self.needs_repaint = true;
+    }
+
+    fn pl_move(&mut self, dir: i32) {
+        let n = self.playlist.len();
+        if n < 2 { return; }
+        self.sync_selection();
+        let range: Vec<usize> = if dir < 0 { (1..n).collect() } else { (0..n - 1).rev().collect() };
+        for i in range {
+            let j = (i as i32 + dir) as usize;
+            if self.pl_selected[i] && !self.pl_selected[j] {
+                self.playlist.swap(i, j);
+                self.pl_selected.swap(i, j);
+                if self.index == i { self.index = j; } else if self.index == j { self.index = i; }
+            }
+        }
+        self.needs_repaint = true;
+    }
+
+    fn pl_save(&mut self) {
+        match self.playlist_path.clone() {
+            Some(path) => {
+                let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                let res = if ext == "m3u" || ext == "m3u8" {
+                    playlist::save_m3u8(&path, &self.playlist)
+                } else {
+                    playlist::save_mpcpl(&path, &self.playlist)
+                };
+                match res {
+                    Ok(()) => self.toast(format!("Saved {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+                    Err(e) => self.toast(format!("Save failed: {e}")),
+                }
+                if matches!(self.popup, Some(Popup::PlaylistMenu) | Some(Popup::SubMenu(_)) | Some(Popup::Menu)) {
+                    self.popup = Some(Popup::Playlist);
+                }
+            }
+            None => self.pl_save_as(),
+        }
+    }
+    fn pl_add_folder(&mut self) {
+        let idx = self.first_selected().unwrap_or(self.index);
+        let Some(item) = self.playlist.get(idx) else {
+            self.toast("No item selected".into());
+            return;
+        };
+        let Some(parent) = item.path.parent().map(|p| p.to_path_buf()) else {
+            self.toast("Item has no containing folder".into());
+            return;
+        };
+        let n = self.add_paths(vec![parent]);
+        self.toast(format!("Added {n} item(s) from folder"));
+        self.popup = Some(Popup::Playlist);
+        self.scroll = 0.0;
+    }
+    fn pl_save_as(&mut self) {
+        if self.playlist.is_empty() {
+            self.toast("Playlist is empty".into());
+            return;
+        }
+        self.needs_repaint = true;
+        self.flush();
+        let default = if self.playlist_name.is_empty() { "playlist.mpcpl".to_string() } else { format!("{}.mpcpl", self.playlist_name) };
+        if let Some(path) = save_file_dialog(self.main_wnd, &self.settings.last_folder, &default, 0) {
+            let p = PathBuf::from(&path);
+            let is_m3u = p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u")).unwrap_or(false);
+            let result = if is_m3u { playlist::save_m3u8(&p, &self.playlist) } else { playlist::save_mpcpl(&p, &self.playlist) };
+            match result {
+                Ok(()) => {
+                    self.playlist_name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.playlist_path = Some(p.clone());
+                    self.toast(format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                }
+                Err(e) => self.toast(format!("Save failed: {e}")),
+            }
+        }
+        self.popup = Some(Popup::Playlist);
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pl_save_thumbnail(&mut self) {
+        let target = self.first_selected().unwrap_or(self.index);
+        if self.idle || target != self.index {
+            self.toast("Play the item first, then save its thumbnail".into());
+            self.popup = Some(Popup::Playlist);
+            return;
+        }
+        self.needs_repaint = true;
+        self.flush();
+        let stem = self.playlist.get(self.index).and_then(|i| i.path.file_stem()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "thumbnail".into());
+        if let Some(path) = save_file_dialog(self.main_wnd, &self.settings.last_folder, &format!("{stem}.jpg"), 1) {
+            self.player().cmd(&["screenshot-to-file", &path, "video"]);
+            self.toast("Thumbnail saved".into());
+        }
+        self.popup = Some(Popup::Playlist);
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pl_explore(&mut self) {
+        let target = self.first_selected().unwrap_or(self.index);
+        if let Some(item) = self.playlist.get(target) {
+            explore_item(&item.path.to_string_lossy());
+        }
+        self.popup = Some(Popup::Playlist);
+    }
+
+    /// Mouse wheel on the strips: over the seek bar seeks by the
+    /// configured step (default 10s), over volume/mute adjusts volume,
+    /// elsewhere on the bottom bar volume, top bar volume.
+    /// `lx, ly` are strip-local logical coords, `delta` signed wheel
+    /// notches (positive = scroll up). Callers convert lParam screen
+    /// coords via ScreenToClient first; lParam is never client coords.
+    fn strip_wheel(&mut self, which: u8, lx: f32, ly: f32, delta: f32) {
+        if self.idle {
+            return;
+        }
+        self.show_controls();
+        if which == 2 {
+            if let Some(lay) = self.layout.clone() {
+                // Match hit_bottom's seek tolerance (10px) so the wheel
+                // zone lines up with the clickable bar, not a wider band.
+                let over_seek = (ly - lay.seek_y).abs() <= 10.0 && lx >= lay.seek_l && lx <= lay.seek_r;
+                let over_vol = lay.row.vol_x.map(|vx| lx >= lay.row.mute - 16.0 && lx <= vx + ui::VOL_W + 8.0 && (ly - lay.row_y).abs() <= 16.0).unwrap_or(false);
+                if over_seek && !over_vol {
+                    let step = self.settings.scroll_seek_secs * delta as f64;
+                    self.player().seek_rel(step);
+                    self.eof_handled = false;
+                    let pos = self.player().position();
+                    self.toast(format!("{} / {}", ui::fmt_time(pos), ui::fmt_time(self.player().duration())));
+                    self.needs_repaint = true;
+                    return;
+                }
+            }
+        }
+        let v = (self.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
+        self.handle_action(Action::SetVolume(v));
+    }
+    fn handle_key(&mut self, vk: usize, ctrl: bool, shift: bool) -> bool {
+        // Context menu over the panel: Escape closes just the menu.
+        if self.pl_menu.is_some() && vk == VK_ESCAPE {
+            self.pl_menu = None;
+            self.pl_menu_view = None;
+            self.needs_repaint = true;
+            self.flush();
+            return true;
+        }
+        let pl_open = matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps)) || self.pl_menu.is_some();
+        if ctrl && vk == 0x37 {
+            self.toggle_playlist();
+            return true;
+        }
+        if pl_open {
+            let handled = match vk {
+                VK_DELETE => { self.handle_action(Action::PlRemove); true }
+                VK_RETURN => {
+                    if let Some(i) = self.first_selected() { self.handle_action(Action::PlPlay(i)); }
+                    true
+                }
+                VK_UP if ctrl => { self.handle_action(Action::PlMove(-1)); true }
+                VK_DOWN if ctrl => { self.handle_action(Action::PlMove(1)); true }
+                VK_UP | VK_DOWN => {
+                    if !self.playlist.is_empty() {
+                        let cur = self.first_selected().unwrap_or(self.index);
+                        let next = if vk == VK_UP { cur.saturating_sub(1) } else { (cur + 1).min(self.playlist.len() - 1) };
+                        self.select_only(next);
+                        self.needs_repaint = true;
+                        self.flush();
+                    }
+                    true
+                }
+                0x41 if ctrl => { self.handle_action(Action::PlSelectAll); true }
+                0x43 if ctrl => { self.handle_action(Action::PlCopy); true }
+                0x56 if ctrl => { self.handle_action(Action::PlPaste); true }
+                0x52 if ctrl => { self.handle_action(Action::PlShuffle); true }
+                0x4F if ctrl => { self.handle_action(Action::PlAddFiles); true }
+                0x53 if ctrl => { self.handle_action(Action::PlSave); true }
+                _ => false,
+            };
+            if handled {
+                self.show_controls();
+                self.needs_repaint = true;
+                self.flush();
+                return true;
+            }
+        }
+        let handled = match vk {
+            VK_SPACE | 0x4B => {
+                self.handle_action(Action::PlayPause);
+                true
+            }
+            VK_LEFT | VK_RIGHT => {
+                let secs = if vk == VK_LEFT {
+                    if shift { -30.0 } else if ctrl { -60.0 } else { -5.0 }
+                } else if shift {
+                    30.0
+                } else if ctrl {
+                    60.0
+                } else {
+                    5.0
+                };
+                if !self.idle {
+                    self.player().seek_rel(secs);
+                    self.skip = Some((secs, Instant::now()));
+                }
+                true
+            }
+            VK_UP => {
+                let v = (self.player().volume() + 5.0).min(130.0);
+                self.handle_action(Action::SetVolume(v));
+                true
+            }
+            VK_DOWN => {
+                let v = (self.player().volume() - 5.0).max(0.0);
+                self.handle_action(Action::SetVolume(v));
+                true
+            }
+            VK_HOME => {
+                if !self.idle {
+                    self.player().seek_abs(0.0);
+                }
+                true
+            }
+            VK_END => {
+                let d = self.player().duration();
+                if !self.idle {
+                    self.player().seek_abs((d - 5.0).max(0.0));
+                }
+                true
+            }
+            VK_PRIOR | 0x50 => {
+                self.prev();
+                true
+            }
+            VK_NEXT | 0x4E => {
+                self.next();
+                true
+            }
+            VK_RETURN => {
+                self.toggle_fullscreen();
+                true
+            }
+            VK_ESCAPE => {
+                if self.pl_menu.is_some() {
+                    self.pl_menu = None;
+                    self.pl_menu_view = None;
+                } else if self.popup.is_some() {
+                    self.close_popup();
+                } else if self.fullscreen {
+                    self.toggle_fullscreen();
+                }
+                true
+            }
+            0x46 => {
+                self.toggle_fullscreen();
+                true
+            }
+            0x4D => {
+                self.handle_action(Action::ToggleMute);
+                true
+            }
+            0x4F if ctrl => {
+                self.handle_action(Action::OpenFile);
+                true
+            }
+            0x51 => {
+                unsafe { PostQuitMessage(0) };
+                true
+            }
+            0x56 => {
+                self.handle_action(Action::ToggleSubtitles);
+                true
+            }
+            0x4C => {
+                self.handle_action(Action::ToggleLoop);
+                true
+            }
+            0x41 => {
+                let audios: Vec<i64> = self.info.tracks.iter().filter(|t| t.kind == "audio").map(|t| t.id).collect();
+                if audios.len() > 1 {
+                    let cur = self.info.tracks.iter().find(|t| t.kind == "audio" && t.selected).map(|t| t.id).unwrap_or(audios[0]);
+                    let pos = audios.iter().position(|id| *id == cur).unwrap_or(0);
+                    let next = audios[(pos + 1) % audios.len()];
+                    self.handle_action(Action::SelectAudio(next));
+                    self.toast(format!("Audio track #{next}"));
+                }
+                true
+            }
+            0x52 => {
+                if shift {
+                    self.handle_action(Action::RotateBack);
+                } else {
+                    self.handle_action(Action::Rotate);
+                }
+                true
+            }
+            0x53 => {
+                self.handle_action(Action::Screenshot);
+                true
+            }
+            0xBE => {
+                self.handle_action(Action::FrameStep);
+                true
+            }
+            0xBC => {
+                self.handle_action(Action::FrameBack);
+                true
+            }
+            0xDB => {
+                let s = (self.player().speed() - 0.1).max(0.1);
+                self.handle_action(Action::SetSpeed((s * 10.0).round() / 10.0));
+                true
+            }
+            0xDD => {
+                let s = (self.player().speed() + 0.1).min(4.0);
+                self.handle_action(Action::SetSpeed((s * 10.0).round() / 10.0));
+                true
+            }
+            0x30..=0x39 => {
+                let pct = (vk - 0x30) as f64 / 10.0;
+                let d = self.player().duration();
+                if d > 0.0 && !self.idle {
+                    self.player().seek_abs(d * pct);
+                }
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            self.show_controls();
+            self.needs_repaint = true;
+            self.flush();
+        }
+        handled
+    }
+
+    // ── Hover / click helpers ─────────────────────────────────────────────
+
+    fn hit_bottom_ctl(&self, lx: f32, ly: f32) -> Option<Control> {
+        self.layout.as_ref().and_then(|lay| ui::hit_bottom(lay, self.fullscreen, lx, ly))
+    }
+
+    fn hit_top_ctl(&self, lx: f32, ly: f32) -> Option<Control> {
+        let maximized = unsafe { IsZoomed(self.main_wnd) != 0 };
+        ui::hit_top(self.w_log, self.fullscreen, maximized, lx, ly)
+    }
+
+    fn set_hover(&mut self, h: Option<Control>) {
+        if self.hover != h {
+            self.hover = h;
+            self.hover_since = Instant::now();
+            self.tip_shown = false;
+            self.hover_cursor = h.map(ui::cursor_for).unwrap_or(0);
+            self.needs_repaint = true;
+            unsafe {
+                let cur = match self.hover_cursor {
+                    1 => IDC_HAND,
+                    2 => IDC_SIZEWE,
+                    _ => IDC_ARROW,
+                };
+                SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+            }
+        }
+    }
+
+    fn activate_control(&mut self, c: Control) {
+        match c {
+            Control::Menu => {
+                self.menu_pos = (8.0, 42.0);
+                self.toggle_popup(Popup::Menu);
+            }
+            Control::WinMin => self.handle_action(Action::Minimize),
+            Control::WinMax => self.handle_action(Action::MaximizeToggle),
+            Control::WinClose => self.handle_action(Action::Close),
+            Control::Play => self.handle_action(Action::PlayPause),
+            Control::Prev => {
+                if self.index > 0 && !self.idle {
+                    self.prev();
+                }
+            }
+            Control::Next => {
+                if self.index + 1 < self.playlist.len() && !self.idle {
+                    self.next();
+                }
+            }
+            Control::Mute => self.handle_action(Action::ToggleMute),
+            Control::Rotate => self.handle_action(Action::Rotate),
+            Control::Mirror => self.handle_action(Action::ToggleMirror),
+            Control::Repeat => self.handle_action(Action::ToggleLoop),
+            Control::Captions => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
+            Control::OnTop => self.handle_action(Action::ToggleOnTop),
+            Control::Speed => self.toggle_popup(Popup::Panel(Panel::Speed)),
+            Control::Playlist => self.toggle_playlist(),
+            Control::Fullscreen => self.handle_action(Action::Fullscreen),
+            _ => {}
+        }
+    }
+
+    // ── Mouse handling: strips ────────────────────────────────────────────
+
+    fn strip_mouse_move(&mut self, which: u8, lx: f32, ly: f32) {
+        // No show_controls() here: hiding the strips generates a synthetic
+        // WM_MOUSEMOVE on the window under the stationary cursor, which
+        // would reshow them and blink. Tick cursor polling handles real
+        // movement; this only updates hover state.
+        if self.drag == Some(Drag::Seek) {
+            self.drag_seek_to(lx);
+            return;
+        }
+        if self.drag == Some(Drag::Volume) {
+            self.drag_volume_to(lx);
+            return;
+        }
+        let h = if which == 1 { self.hit_top_ctl(lx, ly) } else { self.hit_bottom_ctl(lx, ly) };
+        let hs = if which == 2 && h == Some(Control::Seek) {
+            self.layout.as_ref().map(|lay| ((lx - lay.k0) / lay.kw).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        if hs != self.hover_seek {
+            self.hover_seek = hs;
+            self.needs_repaint = true;
+        }
+        self.set_hover(h);
+        if self.needs_repaint {
+            self.flush();
+        }
+    }
+
+    fn strip_mouse_leave(&mut self) {
+        if self.drag.is_none() {
+            let had = self.hover.is_some() || self.hover_seek.is_some();
+            self.hover_seek = None;
+            self.set_hover(None);
+            if had || self.needs_repaint {
+                self.needs_repaint = true;
+                self.flush();
+            }
+        }
+    }
+
+    fn strip_lbutton_down(&mut self, which: u8, lx: f32, ly: f32) {
+        self.show_controls();
+        unsafe {
+            SetForegroundWindow(self.main_wnd);
+            SetFocus(self.main_wnd);
+        }
+        if which == 1 {
+            match self.hit_top_ctl(lx, ly) {
+                Some(Control::TitleDrag) => {
+                    if self.popup.is_some() {
+                        self.close_popup();
+                        self.flush();
+                        return;
+                    }
+                    unsafe {
+                        ReleaseCapture();
+                        SendMessageW(self.main_wnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    }
+                }
+                Some(c) => {
+                    if self.popup.is_some() && c != Control::Menu {
+                        self.close_popup();
+                    }
+                    self.pressed = Some(c);
+                    self.press_strip = 1;
+                    self.set_hover(Some(c));
+                    unsafe { SetCapture(self.top_wnd) };
+                    self.needs_repaint = true;
+                    self.flush();
+                }
+                None => {
+                    if self.popup.is_some() {
+                        self.close_popup();
+                        self.flush();
+                    }
+                }
+            }
+            return;
+        }
+        // Bottom strip.
+        let hit = self.hit_bottom_ctl(lx, ly);
+        if self.popup.is_some() {
+            let same = matches!(
+                (self.popup, hit),
+                (Some(Popup::Panel(Panel::Speed)), Some(Control::Speed))
+                    | (Some(Popup::Panel(Panel::Subtitles)), Some(Control::Captions))
+                    | (Some(Popup::Playlist), Some(Control::Playlist))
+            );
+            if !same {
+                self.close_popup();
+                if hit.is_none() {
+                    self.flush();
+                    return;
+                }
+            }
+        }
+        match hit {
+            Some(Control::Seek) => {
+                unsafe { SetCapture(self.bottom_wnd) };
+                self.press_seek(lx);
+            }
+            Some(Control::Volume) => {
+                unsafe { SetCapture(self.bottom_wnd) };
+                self.press_volume(lx);
+            }
+            Some(c) => {
+                self.pressed = Some(c);
+                self.press_strip = 2;
+                self.set_hover(Some(c));
+                unsafe { SetCapture(self.bottom_wnd) };
+                self.needs_repaint = true;
+                self.flush();
+            }
+            None => {
+                unsafe {
+                    ReleaseCapture();
+                    SendMessageW(self.main_wnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                }
+            }
+        }
+    }
+
+    fn strip_lbutton_up(&mut self, which: u8, lx: f32, ly: f32) {
+        unsafe { ReleaseCapture() };
+        if let Some(d) = self.drag {
+            match d {
+                Drag::Seek => {
+                    let f = self.drag_frac.take();
+                    self.drag = None;
+                    if let Some(f) = f {
+                        let dur = self.player().duration();
+                        if dur > 0.0 {
+                            self.player().seek_abs(f as f64 * dur);
+                        }
+                    }
+                    let h = self.hit_bottom_ctl(lx, ly);
+                    self.hover_seek = if h == Some(Control::Seek) {
+                        self.layout.as_ref().map(|lay| ((lx - lay.k0) / lay.kw).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    self.set_hover(h);
+                }
+                Drag::Volume => {
+                    self.drag = None;
+                    let h = self.hit_bottom_ctl(lx, ly);
+                    self.set_hover(h);
+                }
+            }
+            self.needs_repaint = true;
+            self.flush();
+            return;
+        }
+        if let Some(p) = self.pressed.take() {
+            self.press_strip = 0;
+            let h = if which == 1 { self.hit_top_ctl(lx, ly) } else { self.hit_bottom_ctl(lx, ly) };
+            if h == Some(p) {
+                self.activate_control(p);
+            }
+            self.needs_repaint = true;
+            self.flush();
+        }
+    }
+
+    fn press_seek(&mut self, lx: f32) {
+        let Some(lay) = self.layout.clone() else { return };
+        let f = ((lx - lay.k0) / lay.kw).clamp(0.0, 1.0);
+        self.drag = Some(Drag::Seek);
+        self.drag_frac = Some(f);
+        self.hover_seek = Some(f);
+        self.set_hover(Some(Control::Seek));
+        let dur = self.player().duration();
+        if dur > 0.0 {
+            self.player().seek_abs(f as f64 * dur);
+            self.last_seek_send = Instant::now();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn drag_seek_to(&mut self, lx: f32) {
+        let Some(lay) = self.layout.clone() else { return };
+        let f = ((lx - lay.k0) / lay.kw).clamp(0.0, 1.0);
+        if self.drag_frac == Some(f) {
+            return;
+        }
+        self.drag_frac = Some(f);
+        self.hover_seek = Some(f);
+        let dur = self.player().duration();
+        if dur > 0.0 && self.last_seek_send.elapsed().as_millis() >= 110 {
+            self.player().seek_keyframe(f as f64 * dur);
+            self.last_seek_send = Instant::now();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn press_volume(&mut self, lx: f32) {
+        self.drag = Some(Drag::Volume);
+        self.set_hover(Some(Control::Volume));
+        self.drag_volume_to(lx);
+    }
+
+    fn drag_volume_to(&mut self, lx: f32) {
+        let Some(space) = self.layout.as_ref().and_then(|l| l.row.vol_x) else { return };
+        let vl = space + 4.0;
+        let vw = ui::VOL_W - 8.0;
+        let mut v = ((lx - vl) / vw).clamp(0.0, 1.0) as f64 * ui::VOL_MAX;
+        if (v - 100.0).abs() < 2.5 {
+            v = 100.0;
+        }
+        let v = v.round();
+        let cur = self.player().volume();
+        let was_muted = self.player().muted();
+        if (cur - v).abs() < 0.01 && !was_muted {
+            return;
+        }
+        self.player().set_volume(v);
+        if was_muted {
+            self.player().set_mute(false);
+            self.settings.muted = false;
+        }
+        self.settings.volume = v;
+        self.volume_osd();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    // ── Mouse handling: popup ─────────────────────────────────────────────
+
+    fn popup_hit(&self, lx: f32, ly: f32) -> Option<usize> {
+        let pv = self.popup_view.as_ref()?;
+        ui::popup_hit(&pv.model, pv.content_h, self.scroll, lx, ly)
+    }
+
+    /// Row under the cursor in the playlist context menu (popup2), if open.
+    fn pl_menu_hit(&self, lx: f32, ly: f32) -> Option<usize> {
+        let pv = self.pl_menu_view.as_ref()?;
+        ui::popup_hit(&pv.model, pv.content_h, self.pl_menu_scroll, lx, ly)
+    }
+
+    fn popup_mouse_move(&mut self, lx: f32, ly: f32) {
+        let h = if self.pl_menu_view.is_some() {
+            self.pl_menu_hit(lx, ly)
+        } else {
+            self.popup_hit(lx, ly)
+        }.map(Control::PopupRow);
+        self.set_hover(h);
+        if self.needs_repaint {
+            self.flush();
+        }
+    }
+
+    fn popup_mouse_leave(&mut self) {
+        if self.pressed.is_none() {
+            let had = self.hover.is_some();
+            self.set_hover(None);
+            if had || self.needs_repaint {
+                self.needs_repaint = true;
+                self.flush();
+            }
+        }
+    }
+
+    fn popup_lbutton_down(&mut self, lx: f32, ly: f32) {
+        unsafe {
+            SetForegroundWindow(self.main_wnd);
+            SetFocus(self.main_wnd);
+        }
+        // Context menu over the playlist panel: press a row, never
+        // touch the panel's own selection.
+        if self.pl_menu.is_some() {
+            if let Some(i) = self.pl_menu_hit(lx, ly) {
+                self.pressed = Some(Control::PopupRow(i));
+                self.press_strip = 4;
+                self.set_hover(Some(Control::PopupRow(i)));
+                unsafe { SetCapture(self.popup2_wnd) };
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
+        if self.popup == Some(Popup::Playlist) {
+            if let Some(row) = self.popup_hit(lx, ly) {
+                let pl_idx = match self.popup_view.as_ref().and_then(|pv| pv.model.rows.get(row)) {
+                    Some(RowKind::PlItem(i)) => Some(*i),
+                    _ => None,
+                };
+                if let Some(idx) = pl_idx {
+                    self.sync_selection();
+                    if key_down(VK_CONTROL as i32) {
+                        if idx < self.pl_selected.len() { self.pl_selected[idx] = !self.pl_selected[idx]; }
+                        self.pl_anchor = idx;
+                    } else if key_down(VK_SHIFT as i32) {
+                        let (a, b) = (self.pl_anchor.min(idx), self.pl_anchor.max(idx));
+                        for (i, s) in self.pl_selected.iter_mut().enumerate() { *s = i >= a && i <= b; }
+                    } else {
+                        self.select_only(idx);
+                    }
+                    self.needs_repaint = true;
+                    self.flush();
+                    return;
+                }
+            }
+        }
+        if let Some(i) = self.popup_hit(lx, ly) {
+            self.pressed = Some(Control::PopupRow(i));
+            self.press_strip = 3;
+            self.set_hover(Some(Control::PopupRow(i)));
+            unsafe { SetCapture(self.popup_wnd) };
+            self.needs_repaint = true;
+            self.flush();
+        }
+    }
+
+    fn popup_lbutton_up(&mut self, lx: f32, ly: f32) {
+        unsafe { ReleaseCapture() };
+        let p = self.pressed.take();
+        if self.press_strip == 4 {
+            self.press_strip = 0;
+            let h = self.pl_menu_hit(lx, ly).map(Control::PopupRow);
+            if let (Some(Control::PopupRow(i)), Some(Control::PopupRow(j))) = (p, h) {
+                if i == j {
+                    self.activate_pl_menu_row(i);
+                }
+            }
+            self.set_hover(h);
+            self.needs_repaint = true;
+            self.flush();
+            return;
+        }
+        self.press_strip = 0;
+        let h = self.popup_hit(lx, ly).map(Control::PopupRow);
+        if let (Some(Control::PopupRow(i)), Some(Control::PopupRow(j))) = (p, h) {
+            if i == j {
+                self.activate_popup_row(i);
+            }
+        }
+        self.set_hover(h);
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn activate_popup_row(&mut self, i: usize) {
+        let action = match self.popup_view.as_ref().and_then(|pv| pv.model.rows.get(i)) {
+            Some(RowKind::Item { action, .. }) => action.clone(),
+            Some(RowKind::PlItem(idx)) => Action::PlPlay(*idx),
+            _ => return,
+        };
+        if let Action::OpenPanel(p) = &action {
+            self.popup = Some(Popup::Panel(*p));
+            self.scroll = 0.0;
+            if matches!(self.hover, Some(Control::PopupRow(_))) {
+                self.hover = None;
+                self.hover_cursor = 0;
+            }
+            self.needs_repaint = true;
+            return;
+        }
+        self.handle_action(action.clone());
+        let keep_open = matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps))
+            || (matches!(self.popup, Some(Popup::Panel(_)) | Some(Popup::Menu) | Some(Popup::SubMenu(_)))
+                && matches!(
+                    &action,
+                    Action::AudioDelay(_)
+                        | Action::SubDelay(_)
+                        | Action::SetHwMode(_)
+                        | Action::Aspect(_)
+                        | Action::ToggleLoop
+                        | Action::ToggleMirror
+                        | Action::ToggleOnTop
+                        | Action::Rotate
+                        | Action::RotateBack
+                        | Action::Screenshot
+                        | Action::OpenSub(_)
+                        | Action::BackToMenu
+                        | Action::OpenPanel(_)
+                        | Action::CycleScrollSeek
+                ));
+        if !keep_open {
+            self.close_popup();
+        }
+    }
+
+    /// Activate a row of the playlist context menu (popup2). The playlist
+    /// panel itself stays open; the menu closes on most actions, or
+    /// switches to a submenu (Sort / Options) when one is picked.
+    fn activate_pl_menu_row(&mut self, i: usize) {
+        let Some(action) = self.pl_menu_view.as_ref().and_then(|pv| pv.model.rows.get(i)).and_then(|row| match row {
+            RowKind::Item { action, .. } => Some(action.clone()),
+            _ => None,
+        }) else { return };
+        // Submenus keep the menu surface open on the other variant.
+        if let Action::PlSubMenu(which) = &action {
+            self.pl_menu = Some(if *which == 0 { Popup::PlaylistSort } else { Popup::PlaylistOptions });
+            self.pl_menu_scroll = 0.0;
+            self.needs_repaint = true;
+            return;
+        }
+        let is_back = matches!(action, Action::PlBack);
+        self.handle_action(action);
+        // Keep the menu open only when the action wants a follow-up
+        // surface that is not the panel itself (PlProperties swaps
+        // `popup` to PlaylistProps, so the menu closes there).
+        // Playlist actions that leave `popup == Playlist` and do not
+        // set `pl_menu` (PlSubMenu handled above) close the menu but
+        // never close the panel.
+        if self.popup != Some(Popup::Playlist) || is_back {
+            self.pl_menu = None;
+            self.pl_menu_view = None;
+        }
+        self.needs_repaint = true;
+    }
+
+    fn popup_wheel(&mut self, delta_lines: f32) {
+        if self.pl_menu.is_some() {
+            let max = self.pl_menu_view.as_ref().map_or(0.0, |v| v.scroll_max);
+            if max > 0.0 {
+                self.pl_menu_scroll = (self.pl_menu_scroll - delta_lines * 42.0).clamp(0.0, max);
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
+        let max = self.popup_view.as_ref().map_or(0.0, |v| v.scroll_max);
+        if max <= 0.0 {
+            return;
+        }
+        self.scroll = (self.scroll - delta_lines * 42.0).clamp(0.0, max);
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    // ── Painting ──────────────────────────────────────────────────────────
+
+    /// Paint dirty strips / popup and sync their visibility.
+    fn flush(&mut self) {
+        if !self.controls_visible {
+            unsafe {
+                if IsWindowVisible(self.top_wnd) != 0 {
+                    ShowWindow(self.top_wnd, SW_HIDE);
+                }
+                if IsWindowVisible(self.bottom_wnd) != 0 {
+                    ShowWindow(self.bottom_wnd, SW_HIDE);
+                }
+                if IsWindowVisible(self.popup_wnd) != 0 {
+                    ShowWindow(self.popup_wnd, SW_HIDE);
+                }
+                if IsWindowVisible(self.popup2_wnd) != 0 {
+                    ShowWindow(self.popup2_wnd, SW_HIDE);
+                }
+            }
+            self.needs_repaint = false;
+            return;
+        }
+        if self.needs_repaint {
+            self.paint_overlay();
+        }
+        let want_top = true;
+        let want_bottom = !self.idle;
+        let want_popup = self.popup.is_some();
+        let want_popup2 = self.pl_menu.is_some();
+        unsafe {
+            if (IsWindowVisible(self.top_wnd) != 0) != want_top {
+                ShowWindow(self.top_wnd, if want_top { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if (IsWindowVisible(self.bottom_wnd) != 0) != want_bottom {
+                ShowWindow(self.bottom_wnd, if want_bottom { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if (IsWindowVisible(self.popup_wnd) != 0) != want_popup {
+                ShowWindow(self.popup_wnd, if want_popup { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if (IsWindowVisible(self.popup2_wnd) != 0) != want_popup2 {
+                ShowWindow(self.popup2_wnd, if want_popup2 { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            // popup2 floats above the playlist panel; keep it on top of
+            // popup_wnd even when both are visible.
+            if want_popup && want_popup2 {
+                SetWindowPos(self.popup2_wnd, (-1isize) as HWND, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        self.needs_repaint = false;
+    }
+
+    fn paint_overlay(&mut self) {
+        let Some(o) = self.overlay.as_ref() else { return };
+        let scale = o.scale;
+        unsafe {
+            let mut rc = Rect::default();
+            GetClientRect(self.main_wnd, &mut rc);
+            let (cw, ch) = (rc.w().max(1), rc.h().max(1));
+            let mut origin = Point { x: 0, y: 0 };
+            ClientToScreen(self.main_wnd, &mut origin);
+            let w_log = cw as f32 / scale;
+            let ch_log = ch as f32 / scale;
+            self.w_log = w_log;
+            let bottom_y = origin.y + ch - (ui::BOTTOM_H * scale).round() as i32;
+
+            let title = self.playlist.get(self.index).map(|i| i.name()).unwrap_or_default();
+            let (pos, dur, paused, volume, muted, speed, audio_delay, sub_delay) = if self.idle {
+                (0.0, 0.0, true, self.settings.volume, self.settings.muted, self.settings.speed, 0.0, 0.0)
+            } else {
+                let p = self.player();
+                (
+                    p.position(),
+                    p.duration(),
+                    p.paused(),
+                    p.volume(),
+                    p.muted(),
+                    p.speed(),
+                    p.audio_delay(),
+                    p.sub_delay(),
+                )
+            };
+            let has_prev = self.index > 0 && !self.idle;
+            let has_next = self.index + 1 < self.playlist.len() && !self.idle;
+            let maximized = IsZoomed(self.main_wnd) != 0;
+            let hover_age = self.hover_since.elapsed().as_secs_f32();
+            let tip_alpha = if self.tip_shown && self.hover.is_some() && self.drag.is_none() {
+                ((hover_age - 0.5) / 0.12).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let tip_string = if tip_alpha > 0.0 {
+                self.hover.and_then(|c| ui::tip_for(c, paused, muted, maximized, self.repeat_mode))
+            } else {
+                None
+            };
+            let osd_label = self.osd.as_ref().map(|o| o.label.clone());
+            let osd_frac = self.osd.as_ref().and_then(|o| o.frac);
+            let osd_volume = self.osd.as_ref().map_or(false, |o| o.volume);
+            let skip_secs = self.skip.filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(s, _)| s);
+            let music = self.is_music();
+
+            let snap = Snapshot {
+                idle: self.idle,
+                paused,
+                pos,
+                duration: dur,
+                volume,
+                muted,
+                speed,
+                title: &title,
+                info: &self.info,
+                repeat_mode: self.repeat_mode,
+                scroll_seek_secs: self.settings.scroll_seek_secs,
+                has_prev,
+                has_next,
+                hw_mode: self.player().hw_mode,
+                osd: osd_label.as_deref(),
+                osd_frac,
+                osd_volume,
+                seek_preview: None,
+                drag_frac: self.drag_frac,
+                hover_seek: if self.hover == Some(Control::Seek) || self.drag == Some(Drag::Seek) {
+                    self.hover_seek
+                } else {
+                    None
+                },
+                maximized,
+                fullscreen: self.fullscreen,
+                rotation: self.player().rotate_deg(),
+                mirrored: self.mirrored,
+                on_top: self.on_top,
+                audio_delay,
+                sub_delay,
+                popup: self.popup,
+                scroll: self.scroll,
+                hover: self.hover,
+                pressed: self.pressed,
+                tip: tip_string.as_deref(),
+                tip_alpha,
+                w: w_log,
+                music,
+                skip: skip_secs,
+                playlist: &self.playlist,
+                pl_index: self.index,
+                pl_selected: &self.pl_selected,
+                playlist_name: &self.playlist_name,
+                pl_show_durations: self.pl_show_durations,
+                pl_hide_missing: self.pl_hide_missing,
+                pl_props: self.pl_props,
+            };
+
+            let Some(overlay) = self.overlay.as_mut() else { return };
+            overlay.paint_top(origin.x, origin.y, cw, ui::TOP_STRIP_H, scale, |g, _w, _h| {
+                ui::draw_top(g, &snap);
+            });
+
+            let mut new_layout: Option<Layout> = None;
+            if !self.idle {
+                overlay.paint_bottom(origin.x, bottom_y, cw, ui::BOTTOM_H, scale, |g, _w, _h| {
+                    let lay = ui::bottom_layout(g, &snap);
+                    ui::draw_bottom(g, &snap, &lay);
+                    new_layout = Some(lay);
+                });
+            }
+            self.layout = new_layout;
+
+            let mut new_view: Option<PopupView> = None;
+            if let Some(popup) = self.popup {
+                let model = ui::popup_model(popup, &snap);
+                let full_h = model.height();
+                let ww = model.width + 2.0 * ui::PAD;
+                let avail = match popup {
+                    Popup::Menu | Popup::SubMenu(_) => (ch_log - 16.0).max(80.0),
+                    Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
+                    Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
+                    Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
+                };
+                let content_h = full_h.min(avail);
+                let wh = content_h + 2.0 * ui::PAD;
+                let x_log = match popup {
+                    Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
+                    Popup::Panel(_) | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
+                    Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
+                };
+                let y_log = match popup {
+                    Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
+                    Popup::Playlist | Popup::PlaylistProps => 42.0,
+                    Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
+                    Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
+                };
+                let scroll = self.scroll.min((full_h - content_h).max(0.0));
+                let px = origin.x + (x_log * scale).round() as i32;
+                let py = origin.y + (y_log * scale).round() as i32;
+                overlay.paint_popup(px, py, ww, wh, scale, |g, _w, _h| {
+                    ui::draw_popup(g, &snap, &model, content_h, scroll);
+                });
+                new_view = Some(PopupView {
+                    model,
+                    content_h,
+                    scroll_max: (full_h - content_h).max(0.0),
+                    x: x_log,
+                    y: y_log,
+                    w: ww,
+                    h: wh,
+                });
+                self.scroll = scroll;
+            }
+            self.popup_view = new_view;
+
+            // Playlist context menu on the second surface, over the panel.
+            // `popup` stays Playlist, so the panel is painted above and
+            // this menu just floats in front of it.
+            let mut new_menu_view: Option<PopupView> = None;
+            if let Some(menu) = self.pl_menu {
+                if self.popup == Some(Popup::Playlist) {
+                    let model = ui::popup_model(menu, &snap);
+                    let full_h = model.height();
+                    let ww = model.width + 2.0 * ui::PAD;
+                    let avail = (ch_log - 16.0).max(120.0);
+                    let content_h = full_h.min(avail);
+                    let wh = content_h + 2.0 * ui::PAD;
+                    let x_log = self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0));
+                    let y_log = self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0));
+                    let scroll = self.pl_menu_scroll.min((full_h - content_h).max(0.0));
+                    let px = origin.x + (x_log * scale).round() as i32;
+                    let py = origin.y + (y_log * scale).round() as i32;
+                    overlay.paint_popup2(px, py, ww, wh, scale, |g, _w, _h| {
+                        ui::draw_popup(g, &snap, &model, content_h, scroll);
+                    });
+                    new_menu_view = Some(PopupView {
+                        model,
+                        content_h,
+                        scroll_max: (full_h - content_h).max(0.0),
+                        x: x_log,
+                        y: y_log,
+                        w: ww,
+                        h: wh,
+                    });
+                    self.pl_menu_scroll = scroll;
+                }
+            }
+            self.pl_menu_view = new_menu_view;
+        }
+    }
+
+    fn apply_debug(&mut self, d: &str) {
+        match d {
+            "menu" => self.toggle_popup(Popup::Menu),
+            "speed" => self.toggle_popup(Popup::Panel(Panel::Speed)),
+            "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
+            "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
+            "chapters" => self.toggle_popup(Popup::Panel(Panel::Chapters)),
+            "settings" => self.toggle_popup(Popup::Panel(Panel::Settings)),
+            "osd" => self.volume_osd(),
+            "mute-osd" => {
+                self.player().set_mute(true);
+                self.volume_osd();
+            }
+            "toast" => self.toast("Hardware decoding: D3D11VA".into()),
+            "hover-play" => {
+                self.hover = Some(Control::Play);
+                self.hover_since = Instant::now();
+                self.tip_shown = false;
+                self.last_mouse_move = Instant::now();
+            }
+            "tip-play" => {
+                self.hover = Some(Control::Play);
+                self.hover_since = Instant::now() - std::time::Duration::from_millis(900);
+                self.tip_shown = true;
+                self.last_mouse_move = Instant::now();
+            }
+            "tip-rotate" => {
+                self.hover = Some(Control::Rotate);
+                self.hover_since = Instant::now() - std::time::Duration::from_millis(900);
+                self.tip_shown = true;
+                self.last_mouse_move = Instant::now();
+            }
+            "tip-mute" => {
+                self.hover = Some(Control::Mute);
+                self.hover_since = Instant::now() - std::time::Duration::from_millis(900);
+                self.tip_shown = true;
+                self.last_mouse_move = Instant::now();
+            }
+            "hover-close" => {
+                self.hover = Some(Control::WinClose);
+                self.hover_since = Instant::now();
+                self.tip_shown = false;
+                self.last_mouse_move = Instant::now();
+            }
+            "hover-seek" => {
+                self.hover = Some(Control::Seek);
+                self.hover_seek = Some(0.55);
+                self.hover_since = Instant::now();
+                self.tip_shown = false;
+                self.last_mouse_move = Instant::now();
+            }
+            "skip" => {
+                self.skip = Some((5.0, Instant::now()));
+                self.hover = None;
+                self.last_mouse_move = Instant::now();
+            }
+            "playlist" => {
+                self.popup = Some(Popup::Playlist);
+                self.sync_selection();
+                if !self.playlist.is_empty() {
+                    let i = self.index.min(self.playlist.len() - 1);
+                    self.pl_selected[i] = true;
+                }
+                self.scroll = 0.0;
+                self.last_mouse_move = Instant::now();
+            }
+            "hover-menu" => {
+                self.hover = Some(Control::Menu);
+                self.hover_since = Instant::now();
+                self.tip_shown = false;
+                self.last_mouse_move = Instant::now();
+            }
+            _ => {}
+        }
+        self.needs_repaint = true;
+    }
+
+    fn st_log(&mut self, line: String) {
+        use std::io::Write;
+        if let Some(f) = self.stats_log.as_mut() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+
+    fn st_click_popup_row(&mut self, pred: impl Fn(&str, &str) -> bool) {
+        let Some(pv) = self.popup_view.as_ref() else {
+            self.st_log("ST click FAIL: no popup".into());
+            return;
+        };
+        let mut y = ui::PAD + 8.0;
+        let mut target = None;
+        for row in &pv.model.rows {
+            let h = row.height();
+            if let RowKind::Item { text, right, .. } = row {
+                if pred(text, right) {
+                    target = Some(y + h / 2.0);
+                    break;
+                }
+            }
+            y += h;
+        }
+        match target {
+            Some(ly) => {
+                let lx = ui::PAD + 20.0;
+                self.popup_lbutton_down(lx, ly);
+                self.popup_lbutton_up(lx, ly);
+            }
+            None => self.st_log("ST click FAIL: row not found".into()),
+        }
+    }
+
+    fn selftest_tick(&mut self) {
+        if !self.selftest || self.idle || self.load_time.elapsed().as_millis() < 1600 || self.tick_count % 3 != 0 {
+            return;
+        }
+        let step = self.selftest_step;
+        self.selftest_step += 1;
+        let dur = self.player().duration();
+        match step {
+            0 => {
+                let hw = self.player().prop("hwdec-current");
+                self.st_log(format!("ST0 info dur={dur:.2} hwdec={hw} tracks={}", self.info.tracks.len()));
+                let lay = self.layout.clone();
+                if let Some(lay) = lay {
+                    let lx = lay.k0 + lay.kw * 0.5;
+                    self.strip_lbutton_down(2, lx, lay.seek_y);
+                    self.strip_lbutton_up(2, lx, lay.seek_y);
+                } else {
+                    self.st_log("ST0 FAIL no layout".into());
+                }
+            }
+            1 => {
+                let pos = self.player().position();
+                let ok = pos > dur * 0.4 && pos < dur * 0.65;
+                self.st_log(format!("ST1 seek50 pos={pos:.2} dur={dur:.2} {}", if ok { "PASS" } else { "FAIL" }));
+            }
+            2 => {
+                self.st_log(format!("ST2 paused_before={}", self.player().paused()));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.play, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.play, lay.row_y);
+                }
+            }
+            3 => {
+                let p = self.player().paused();
+                self.st_log(format!("ST3 play_toggles_pause paused={p} {}", if p { "PASS" } else { "FAIL" }));
+            }
+            4 => {
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.play, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.play, lay.row_y);
+                }
+            }
+            5 => {
+                let p = self.player().paused();
+                self.st_log(format!("ST5 play_resumes paused={p} {}", if !p { "PASS" } else { "FAIL" }));
+            }
+            6 => {
+                self.st_muted0 = self.player().muted();
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.mute, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.mute, lay.row_y);
+                }
+            }
+            7 => {
+                let m = self.player().muted();
+                self.st_log(format!("ST7 mute muted={m} {}", if m != self.st_muted0 { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.mute, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.mute, lay.row_y);
+                }
+            }
+            8 => {
+                let m = self.player().muted();
+                self.st_log(format!("ST8 unmute muted={m} {}", if m == self.st_muted0 { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(vx) = lay.row.vol_x {
+                        let lx = vx + 4.0 + (ui::VOL_W - 8.0) * 0.75;
+                        self.strip_lbutton_down(2, lx, lay.row_y);
+                        self.strip_lbutton_up(2, lx, lay.row_y);
+                    }
+                }
+            }
+            9 => {
+                let v = self.player().volume();
+                let ok = (v - 97.5).abs() <= 1.5;
+                self.st_log(format!("ST9 volume75 vol={v} {}", if ok { "PASS" } else { "FAIL" }));
+            }
+            10 => {
+                self.st_log(format!("ST10 key_seek pos_before={:.2}", self.player().position()));
+                self.handle_key(0x27, false, false);
+            }
+            11 => {
+                let pos = self.player().position();
+                let ok = pos > 3.0;
+                self.st_log(format!("ST11 key_right pos={pos:.2} {}", if ok { "PASS" } else { "FAIL" }));
+                self.handle_key(0x4D, false, false);
+            }
+            12 => {
+                let m = self.player().muted();
+                self.st_log(format!("ST12 key_m muted={m} {}", if m { "PASS" } else { "FAIL" }));
+                self.handle_key(0x4D, false, false);
+            }
+            13 => {
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(rx) = lay.row.rotate {
+                        self.strip_lbutton_down(2, rx, lay.row_y);
+                        self.strip_lbutton_up(2, rx, lay.row_y);
+                    }
+                }
+            }
+            14 => {
+                let r = self.player().rotate_deg();
+                self.st_log(format!("ST14 rotate90 rot={r} {}", if r == 90 { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(rx) = lay.row.rotate {
+                        for _ in 0..3 {
+                            self.strip_lbutton_down(2, rx, lay.row_y);
+                            self.strip_lbutton_up(2, rx, lay.row_y);
+                        }
+                    }
+                }
+            }
+            15 => {
+                let r = self.player().rotate_deg();
+                self.st_log(format!("ST15 rotate360 rot={r} {}", if r == 0 { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(mx) = lay.row.mirror {
+                        self.strip_lbutton_down(2, mx, lay.row_y);
+                        self.strip_lbutton_up(2, mx, lay.row_y);
+                    }
+                }
+            }
+            16 => {
+                let m = self.mirrored;
+                self.st_log(format!("ST16 mirror_on mirrored={m} {}", if m { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(mx) = lay.row.mirror {
+                        self.strip_lbutton_down(2, mx, lay.row_y);
+                        self.strip_lbutton_up(2, mx, lay.row_y);
+                    }
+                }
+            }
+            17 => {
+                let m = self.mirrored;
+                self.st_log(format!("ST17 mirror_off mirrored={m} {}", if !m { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.repeat, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.repeat, lay.row_y);
+                }
+            }
+            18 => {
+                let l = self.repeat_mode;
+                self.st_log(format!("ST18 repeat_mode mode={l} {}", if l == 1 { "PASS" } else { "FAIL" }));
+                self.strip_lbutton_down(1, ui::MENU_X, ui::MENU_Y);
+                self.strip_lbutton_up(1, ui::MENU_X, ui::MENU_Y);
+            }
+            19 => {
+                let ok = self.popup == Some(Popup::Menu) && self.popup_view.is_some();
+                self.st_log(format!("ST19 menu_open={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                self.handle_action(Action::OpenSub(0));
+                self.flush();
+                self.st_click_popup_row(|text, right| (text == "Play" || text == "Pause") && right == "Space");
+            }
+            20 => {
+                let p = self.player().paused();
+                let closed = self.popup.is_none();
+                let ok = p && closed;
+                self.st_log(format!("ST20 menu_playpause paused={p} closed={closed} {}", if ok { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.speed, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.speed, lay.row_y);
+                }
+            }
+            21 => {
+                let ok = self.popup == Some(Popup::Panel(Panel::Speed));
+                self.st_log(format!("ST21 speed_panel={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                self.st_click_popup_row(|text, _| text.starts_with("1.5"));
+            }
+            22 => {
+                let s = self.player().speed();
+                let ok = (s - 1.5).abs() < 0.01;
+                self.st_log(format!("ST22 speed15 speed={s:.2} {}", if ok { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    if let Some(cx) = lay.row.captions {
+                        self.strip_lbutton_down(2, cx, lay.row_y);
+                        self.strip_lbutton_up(2, cx, lay.row_y);
+                    }
+                }
+            }
+            23 => {
+                let ok = self.popup == Some(Popup::Panel(Panel::Subtitles));
+                self.st_log(format!("ST23 subtitles_panel={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                self.handle_key(0x1B, false, false);
+            }
+            24 => {
+                let ok = self.popup.is_none();
+                self.st_log(format!("ST24 esc_closes={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.fullscreen, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.fullscreen, lay.row_y);
+                }
+            }
+            25 => {
+                let ok = self.fullscreen;
+                self.st_log(format!("ST25 fullscreen_on={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    self.strip_lbutton_down(2, lay.row.fullscreen, lay.row_y);
+                    self.strip_lbutton_up(2, lay.row.fullscreen, lay.row_y);
+                }
+            }
+            26 => {
+                let ok = !self.fullscreen;
+                self.st_log(format!("ST26 fullscreen_off={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                self.handle_key(0x35, false, false);
+            }
+            27 => {
+                let pos = self.player().position();
+                let ok = pos > dur * 0.4;
+                self.st_log(format!("ST27 key_5 pos={pos:.2} dur={dur:.2} {}", if ok { "PASS" } else { "FAIL" }));
+                let hw = self.player().prop("hwdec-current");
+                let drop = self.player().prop("frame-drop-count");
+                self.st_log(format!("ST28 hwdec={hw} drop={drop} {}", if hw == "d3d11va" { "PASS" } else { "FAIL" }));
+            }
+            28 => {
+                self.handle_key(0x37, true, false);
+                let ok = self.popup == Some(Popup::Playlist) && self.playlist.len() > 1;
+                self.st_log(format!("ST29 playlist_open={} items={} {}", self.popup == Some(Popup::Playlist), self.playlist.len(), if ok { "PASS" } else { "FAIL" }));
+            }
+            29 => {
+                let first = self.playlist[0].name();
+                self.select_only(0);
+                self.handle_action(Action::PlMove(1));
+                let ok = self.playlist[1].name() == first;
+                self.st_log(format!("ST30 pl_move_down {}", if ok { "PASS" } else { "FAIL" }));
+                self.handle_action(Action::PlMove(-1));
+            }
+            30 => {
+                let cur = self.playlist[self.index].name();
+                let len = self.playlist.len();
+                self.handle_action(Action::PlShuffle);
+                let ok = self.playlist.len() == len && self.playlist[self.index].name() == cur;
+                self.st_log(format!("ST31 pl_shuffle_keeps_current {}", if ok { "PASS" } else { "FAIL" }));
+            }
+            31 => {
+                self.handle_action(Action::PlSort(0));
+                let names: Vec<String> = self.playlist.iter().map(|i| i.name().to_ascii_lowercase()).collect();
+                let mut sorted = names.clone();
+                sorted.sort();
+                let ok = names == sorted && self.popup == Some(Popup::Playlist);
+                self.st_log(format!("ST32 pl_sort_name {}", if ok { "PASS" } else { "FAIL" }));
+            }
+            32 => {
+                let len = self.playlist.len();
+                let victim = if self.index == 0 { 1 } else { 0 };
+                self.select_only(victim);
+                self.handle_action(Action::PlRemove);
+                let ok = self.playlist.len() == len - 1;
+                self.st_log(format!("ST33 pl_remove len={} {}", self.playlist.len(), if ok { "PASS" } else { "FAIL" }));
+            }
+            33 => {
+                self.handle_action(Action::PlSelectAll);
+                let ok = self.pl_selected.iter().all(|s| *s);
+                self.st_log(format!("ST34 pl_select_all {}", if ok { "PASS" } else { "FAIL" }));
+                if let Some(lay) = self.layout.clone() {
+                    let pos0 = self.player().position();
+                    self.strip_wheel(2, lay.seek_l + 20.0, lay.seek_y, 1.0);
+                    let pos1 = self.player().position();
+                    let ok = (pos1 - pos0 - self.settings.scroll_seek_secs).abs() < 2.0;
+                    self.st_log(format!("ST35 scroll_seek pos {pos0:.1}->{pos1:.1} {}", if ok { "PASS" } else { "FAIL" }));
+                    let vol0 = self.player().volume();
+                    self.strip_wheel(2, lay.row.mute, lay.row_y, 1.0);
+                    let vol1 = self.player().volume();
+                    let ok = (vol1 - vol0 - 5.0).abs() < 0.6 || vol0 >= 125.0;
+                    self.st_log(format!("ST36 scroll_volume vol {vol0:.0}->{vol1:.0} {}", if ok { "PASS" } else { "FAIL" }));
+                }
+                self.st_log("ST_DONE".into());
+                unsafe { PostQuitMessage(0) };
+            }
+            _ => unsafe { PostQuitMessage(0) },
+        }
+    }
+
+    fn do_capture(&mut self, path: &str) {
+        unsafe {
+            let mut rc = Rect::default();
+            GetWindowRect(self.main_wnd, &mut rc);
+            let w = (rc.right - rc.left).max(1);
+            let h = (rc.bottom - rc.top).max(1);
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w,
+                    bi_height: -h,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(mem);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return;
+            }
+            let old = SelectObject(mem, bmp);
+            BitBlt(mem, 0, 0, w, h, screen, rc.left, rc.top, 0x00CC_0020 | 0x4000_0000);
+            let mut out: Vec<u8> = Vec::with_capacity(54 + (w * h * 4) as usize);
+            out.extend_from_slice(b"BM");
+            out.extend_from_slice(&((54 + w * h * 4) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&54u32.to_le_bytes());
+            out.extend_from_slice(&40u32.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&(-h).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&32u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(w * h * 4).to_le_bytes());
+            out.extend_from_slice(&[0u8; 16]);
+            let slice = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            out.extend_from_slice(slice);
+            let _ = std::fs::write(path, out);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
+
+    fn paint_idle(&self) {
+        let Some(overlay) = self.overlay.as_ref() else { return };
+        let scale = overlay.scale;
+        unsafe {
+            let mut rc = Rect::default();
+            GetClientRect(self.main_wnd, &mut rc);
+            let (cw, ch) = (rc.w().max(1), rc.h().max(1));
+            let hdc = GetDC(self.main_wnd);
+            let hover = self.idle_open_hover;
+            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_idle(g, w, h, hover));
+            ReleaseDC(self.main_wnd, hdc);
+        }
+    }
+
+    // ── 100 ms timer ──────────────────────────────────────────────────────
+
+    fn tick(&mut self) {
+        self.tick_count += 1;
+        // mpv events
+        let events = self.player().poll_events();
+        for ev in events {
+            match ev {
+                Event::Shutdown => unsafe { PostQuitMessage(0) },
+                Event::FileLoaded => {
+                    if let Some(sub) = self.pending_subtitle.take() {
+                        self.player().cmd(&["sub-add", &sub.to_string_lossy(), "select"]);
+                    }
+                    let dur = self.player().duration();
+                    if dur > 0.0 {
+                        if let Some(item) = self.playlist.get_mut(self.index) {
+                            item.duration_ms = Some((dur * 1000.0) as u64);
+                        }
+                    }
+                    self.info = self.player().media_info();
+                    if !self.settings.subtitles_on {
+                        self.player().select_sub(None);
+                        self.info = self.player().media_info();
+                    }
+                    self.needs_repaint = true;
+                }
+                Event::EndFileEof => {
+                    if !self.eof_handled {
+                        self.eof_handled = true;
+                        self.advance_eof();
+                    }
+                }
+                Event::EndFileError => {
+                    self.toast("Could not play this file".into());
+                    if self.index + 1 < self.playlist.len() {
+                        self.next();
+                    } else {
+                        self.go_idle();
+                    }
+                }
+                Event::Other(_) => {}
+            }
+        }
+        // keep-open=yes pauses at EOF without END_FILE: poll eof-reached.
+        // Taskbar overlay badge (MPC-style), only on state change.
+        let ov: i8 = if self.idle {
+            0
+        } else if self.player().paused() {
+            2
+        } else {
+            1
+        };
+        if ov != self.overlay_state {
+            self.overlay_state = ov;
+            set_taskbar_overlay(self.main_wnd, ov);
+        }
+        if !self.idle && !self.eof_handled && self.repeat_mode != 2 && self.player().eof_reached() {
+            self.eof_handled = true;
+            self.advance_eof();
+        }
+        // hwdec verification (after load settles)
+        if !self.idle && self.load_time.elapsed().as_millis() > 800 {
+            if let Some(note) = self.player_mut().verify_hwdec() {
+                self.toast(note);
+                self.info = self.player().media_info();
+            }
+        }
+        // pending single click (pause) vs double click (fullscreen)
+        if let Some(t) = self.pending_single_click {
+            if t.elapsed().as_millis() > 260 {
+                self.pending_single_click = None;
+                self.handle_action(Action::PlayPause);
+            }
+        }
+        // cursor movement shows controls
+        let cursor = cursor_pos();
+        if cursor.x != self.last_cursor.x || cursor.y != self.last_cursor.y {
+            self.last_cursor = cursor;
+            let mut rc = Rect::default();
+            unsafe {
+                GetWindowRect(self.main_wnd, &mut rc);
+            }
+            if cursor.x >= rc.left && cursor.x < rc.right && cursor.y >= rc.top && cursor.y < rc.bottom {
+                self.show_controls();
+            }
+        }
+        // auto-hide controls while playing
+        if self.controls_visible
+            && !self.idle
+            && self.popup.is_none()
+            && self.drag.is_none()
+            && !self.player().paused()
+            && !self.force_show_controls
+            && self.last_mouse_move.elapsed().as_millis() > 5000
+        {
+            self.hide_controls();
+        }
+        if self.force_hide_controls && !self.idle {
+            self.hide_controls();
+        }
+        // tooltip delay / fade
+        if let Some(_) = self.hover {
+            if self.drag.is_none() {
+                let ms = self.hover_since.elapsed().as_millis();
+                if !self.tip_shown && ms >= 500 {
+                    self.tip_shown = true;
+                    self.needs_repaint = true;
+                } else if self.tip_shown && ms < 700 {
+                    self.needs_repaint = true;
+                }
+            }
+        }
+        // OSD / skip pill expiry
+        if let Some(o) = &self.osd {
+            if o.at.elapsed().as_millis() > 1500 {
+                self.osd = None;
+                self.needs_repaint = true;
+            }
+        }
+        if let Some((_, t)) = &self.skip {
+            if t.elapsed().as_millis() > 1500 {
+                self.skip = None;
+                self.needs_repaint = true;
+            }
+        }
+        // stats log (benchmark)
+        if self.tick_count % 5 == 0 {
+            if self.stats_log.is_some() {
+                use std::io::Write;
+                let line = {
+                    let p = self.player();
+                    format!(
+                        "t={:.1} hwdec={} pos={:.2} drop={} vdrop={}",
+                        self.started.elapsed().as_secs_f64(),
+                        p.prop("hwdec-current"),
+                        p.position(),
+                        p.prop("frame-drop-count"),
+                        p.prop("decoder-frame-drop-count")
+                    )
+                };
+                if let Some(f) = self.stats_log.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                    let _ = f.flush();
+                }
+            }
+        }
+        if let Some(path) = self.capture_path.clone() {
+            if !self.capture_done && self.started.elapsed().as_millis() as u64 >= self.capture_delay_ms {
+                if self.capture_stage == 0 {
+                    if let Some(d) = self.debug_mode.clone() {
+                        self.apply_debug(&d);
+                        self.flush();
+                    }
+                    unsafe {
+                        for w in [self.main_wnd, self.top_wnd, self.bottom_wnd, self.popup_wnd] {
+                            SetWindowPos(w, (-1isize) as HWND, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                    self.capture_stage = 1;
+                } else {
+                    self.capture_done = true;
+                    self.do_capture(&path);
+                    unsafe {
+                        for w in [self.main_wnd, self.top_wnd, self.bottom_wnd, self.popup_wnd] {
+                            SetWindowPos(w, (-2isize) as HWND, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    }
+                }
+            }
+        }
+        if self.quit_after_secs > 0 && self.started.elapsed().as_secs() >= self.quit_after_secs {
+            unsafe { PostQuitMessage(0) };
+            return;
+        }
+        self.selftest_tick();
+        // repaint: on demand, plus seek progress at 5 fps while visible+playing
+        let progress_paint = self.controls_visible && !self.idle && !self.player().paused() && self.tick_count % 5 == 0;
+        if self.needs_repaint || progress_paint {
+            self.needs_repaint = true;
+            self.flush();
+        }
+    }
+}
+
+fn is_media(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn app() -> *mut App {
+    APP.load(Ordering::SeqCst)
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE {
+        return 0; // frameless even before App exists (window creation)
+    }
+    let a = app();
+    if a.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *a;
+    match msg {
+        WM_NCHITTEST => {
+            if app.fullscreen || IsZoomed(hwnd) != 0 {
+                return HTCLIENT;
+            }
+            let mut rc = Rect::default();
+            GetWindowRect(hwnd, &mut rc);
+            let x = lo_word(lp) as i32;
+            let y = hi_word(lp) as i32;
+            let edge = 7;
+            let left = x < rc.left + edge;
+            let right = x >= rc.right - edge;
+            let top = y < rc.top + edge;
+            let bottom = y >= rc.bottom - edge;
+            match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            }
+        }
+        WM_SIZE | WM_MOVE | WM_WINDOWPOSCHANGED => {
+            app.layout();
+            0
+        }
+        WM_DPICHANGED => {
+            let s = dpi_scale(hwnd);
+            if let Some(overlay) = app.overlay.as_mut() {
+                overlay.scale = s;
+            }
+            app.layout();
+            0
+        }
+        WM_PAINT => {
+            if app.idle {
+                app.paint_idle();
+                ValidateRect(hwnd, std::ptr::null());
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_MOUSEMOVE => {
+            if app.idle {
+                let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+                let lx = lo_word(lp) as f32 / scale;
+                let ly = hi_word(lp) as f32 / scale;
+                let w = app.last_cw as f32 / scale;
+                let h = app.last_ch as f32 / scale;
+                let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
+                let hov = lx >= bx && lx < bx + bw && ly >= by && ly < by + bh;
+                if hov != app.idle_open_hover {
+                    app.idle_open_hover = hov;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            if app.idle {
+                let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+                let lx = lo_word(lp) as f32 / scale;
+                let ly = hi_word(lp) as f32 / scale;
+                let w = app.last_cw as f32 / scale;
+                let h = app.last_ch as f32 / scale;
+                let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
+                if lx >= bx && lx < bx + bw && ly >= by && ly < by + bh {
+                    app.handle_action(Action::OpenFile);
+                }
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_TIMER => {
+            app.tick();
+            0
+        }
+        WM_KEYDOWN => {
+            let ctrl = key_down(VK_CONTROL as i32);
+            let shift = key_down(VK_SHIFT as i32);
+            if app.handle_key(wp, ctrl, shift) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_DROPFILES => {
+            let files = dropped_files(lp as *mut std::ffi::c_void);
+            app.open_paths(files.into_iter().map(PathBuf::from).collect());
+            0
+        }
+        WM_APPCOMMAND => {
+            let cmd = ((lp >> 16) & 0x0fff) as u32;
+            match cmd {
+                APPCOMMAND_MEDIA_PLAY_PAUSE => app.handle_action(Action::PlayPause),
+                APPCOMMAND_MEDIA_STOP => app.handle_action(Action::Stop),
+                APPCOMMAND_MEDIA_NEXTTRACK => app.next(),
+                APPCOMMAND_MEDIA_PREVIOUSTRACK => app.prev(),
+                APPCOMMAND_VOLUME_MUTE => app.handle_action(Action::ToggleMute),
+                APPCOMMAND_VOLUME_UP => {
+                    let v = (app.player().volume() + 5.0).min(130.0);
+                    app.handle_action(Action::SetVolume(v));
+                }
+                APPCOMMAND_VOLUME_DOWN => {
+                    let v = (app.player().volume() - 5.0).max(0.0);
+                    app.handle_action(Action::SetVolume(v));
+                }
+                _ => return DefWindowProcW(hwnd, msg, wp, lp),
+            }
+            app.needs_repaint = true;
+            app.flush();
+            1
+        }
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp as *mut MinMaxInfo);
+            info.pt_min_track_size = Point { x: 640, y: 400 };
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CLOSE => {
+            PostQuitMessage(0);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Subclass proc on top of mpv's video window: intercept clicks/keys/wheel,
+/// forward everything else to mpv's own proc.
+unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let a = app();
+    if a.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *a;
+    match msg {
+        WM_LBUTTONDOWN => {
+            SetFocus(app.main_wnd);
+            if app.popup.is_some() {
+                app.close_popup();
+                app.show_controls();
+                app.needs_repaint = true;
+                app.flush();
+                return 0;
+            }
+            app.show_controls();
+            app.flush();
+            if !app.idle {
+                app.pending_single_click = Some(Instant::now());
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            app.pending_single_click = None;
+            app.toggle_fullscreen();
+            0
+        }
+        WM_RBUTTONDOWN => {
+            app.show_controls();
+            let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            app.menu_pos = (lo_word(lp) as f32 / scale, hi_word(lp) as f32 / scale);
+            app.toggle_popup(Popup::Menu);
+            app.needs_repaint = true;
+            app.flush();
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = wheel_delta(wp);
+            let v = (app.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
+            app.handle_action(Action::SetVolume(v));
+            app.flush();
+            0
+        }
+        WM_MOUSEMOVE => chain_video(app, hwnd, msg, wp, lp),
+        WM_KEYDOWN => {
+            let ctrl = key_down(VK_CONTROL as i32);
+            let shift = key_down(VK_SHIFT as i32);
+            if app.handle_key(wp, ctrl, shift) {
+                0
+            } else {
+                chain_video(app, hwnd, msg, wp, lp)
+            }
+        }
+        WM_DROPFILES => {
+            let files = dropped_files(lp as *mut std::ffi::c_void);
+            app.open_paths(files.into_iter().map(PathBuf::from).collect());
+            0
+        }
+        _ => chain_video(app, hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn chain_video(app: &App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match app.orig_video_proc {
+        Some(proc_) => CallWindowProcW(proc_, hwnd, msg, wp, lp),
+        None => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Top / bottom strip window proc (`which`: 1 = top, 2 = bottom).
+unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let a = app();
+    if a.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *a;
+    let which = if hwnd == app.top_wnd {
+        1
+    } else if hwnd == app.bottom_wnd {
+        2
+    } else {
+        0
+    };
+    let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+    let lx = lo_word(lp) as f32 / scale;
+    let ly = hi_word(lp) as f32 / scale;
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_SETCURSOR => {
+            let cur = match app.hover_cursor {
+                1 => IDC_HAND,
+                2 => IDC_SIZEWE,
+                _ => IDC_ARROW,
+            };
+            SetCursor(LoadCursorW(std::ptr::null_mut(), cur));
+            1
+        }
+        WM_NCHITTEST => {
+            let maximized = IsZoomed(app.main_wnd) != 0;
+            if app.fullscreen || maximized {
+                return HTCLIENT;
+            }
+            let mut rc = Rect::default();
+            GetWindowRect(hwnd, &mut rc);
+            let x = lo_word(lp);
+            let y = hi_word(lp);
+            let edge = 6;
+            let top = y < rc.top + edge;
+            let bottom = y >= rc.bottom - edge;
+            let left = x < rc.left + edge;
+            let right = x >= rc.right - edge;
+            match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            }
+        }
+        WM_MOUSEMOVE => {
+            track_leave(hwnd);
+            app.strip_mouse_move(which, lx, ly);
+            0
+        }
+        WM_MOUSELEAVE => {
+            app.strip_mouse_leave();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            app.strip_lbutton_down(which, lx, ly);
+            0
+        }
+        WM_LBUTTONUP => {
+            app.strip_lbutton_up(which, lx, ly);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if which == 1 {
+                if app.hit_top_ctl(lx, ly) == Some(Control::TitleDrag) && app.popup.is_none() {
+                    app.toggle_fullscreen();
+                }
+            } else if which == 2 {
+                if app.hit_bottom_ctl(lx, ly).is_none() && app.popup.is_none() {
+                    app.toggle_fullscreen();
+                }
+            }
+            0
+        }
+        WM_RBUTTONDOWN => {
+            if which == 1 {
+                app.menu_pos = (8.0, 42.0);
+                app.toggle_popup(Popup::Menu);
+                app.needs_repaint = true;
+                app.flush();
+            } else if which == 2 {
+                match app.hit_bottom_ctl(lx, ly) {
+                    Some(Control::Rotate) => {
+                        app.handle_action(Action::RotateBack);
+                        app.needs_repaint = true;
+                        app.flush();
+                    }
+                    Some(Control::Playlist) => {
+                        app.toggle_playlist();
+                        app.needs_repaint = true;
+                        app.flush();
+                    }
+                    None => {
+                        app.menu_pos = (lx, app.last_ch as f32 / scale - ui::BOTTOM_H + ly);
+                        app.toggle_popup(Popup::Menu);
+                        app.needs_repaint = true;
+                        app.flush();
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // WM_MOUSEWHEEL lParam is screen coords; convert to this
+            // window's client coords before comparing with layout.
+            let mut pt = Point { x: lo_word(lp), y: hi_word(lp) };
+            ScreenToClient(hwnd, &mut pt);
+            let delta = wheel_delta(wp);
+            app.strip_wheel(which, pt.x as f32 / scale, pt.y as f32 / scale, delta);
+            app.flush();
+            0
+        }
+        WM_KEYDOWN => {
+            let ctrl = key_down(VK_CONTROL as i32);
+            let shift = key_down(VK_SHIFT as i32);
+            if app.handle_key(wp, ctrl, shift) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_DROPFILES => {
+            let files = dropped_files(lp as *mut std::ffi::c_void);
+            app.open_paths(files.into_iter().map(PathBuf::from).collect());
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Popup (menus / panels) window proc. `hwnd` is popup_wnd for the
+/// panel itself and popup2_wnd for the playlist context menu; both
+/// share this proc and dispatch on the window, so the panel stays
+/// painted while the menu floats over it.
+unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let a = app();
+    if a.is_null() {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let app = &mut *a;
+    let is_menu_surface = hwnd == app.popup2_wnd;
+    let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+    let lx = lo_word(lp) as f32 / scale;
+    let ly = hi_word(lp) as f32 / scale;
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+            1
+        }
+        WM_MOUSEMOVE => {
+            track_leave(hwnd);
+            app.popup_mouse_move(lx, ly);
+            0
+        }
+        WM_MOUSELEAVE => {
+            app.popup_mouse_leave();
+            0
+        }
+        WM_LBUTTONDOWN => {
+            app.popup_lbutton_down(lx, ly);
+            0
+        }
+        WM_LBUTTONUP => {
+            app.popup_lbutton_up(lx, ly);
+            0
+        }
+        WM_RBUTTONDOWN => {
+            if is_menu_surface {
+                // Right-clicking the context menu itself closes just
+                // the menu; the playlist panel underneath stays open.
+                app.pl_menu = None;
+                app.pl_menu_view = None;
+            } else {
+                match app.popup {
+                    Some(Popup::Playlist) => {
+                        if app.pl_menu.is_some() {
+                            // Re-right-clicking the panel while the menu
+                            // is open just refreshes the menu position.
+                            if let Some(pv) = &app.popup_view { app.pl_menu_pos = (pv.x + lx, pv.y + ly); }
+                            app.pl_menu_scroll = 0.0;
+                        } else {
+                            if let Some(row) = app.popup_hit(lx, ly) {
+                                let pl_idx = match app.popup_view.as_ref().and_then(|pv| pv.model.rows.get(row)) {
+                                    Some(RowKind::PlItem(i)) => Some(*i),
+                                    _ => None,
+                                };
+                                if let Some(idx) = pl_idx {
+                                    app.sync_selection();
+                                    if !app.pl_selected.get(idx).copied().unwrap_or(false) { app.select_only(idx); }
+                                }
+                            }
+                            if let Some(pv) = &app.popup_view { app.pl_menu_pos = (pv.x + lx, pv.y + ly); }
+                            app.pl_menu = Some(Popup::PlaylistMenu);
+                            app.pl_menu_scroll = 0.0;
+                        }
+                    }
+                    Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps) => {
+                        app.popup = Some(Popup::Playlist);
+                        app.pl_menu = None;
+                        app.pl_menu_view = None;
+                    }
+                    _ => app.close_popup(),
+                }
+            }
+            app.needs_repaint = true;
+            app.flush();
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if app.popup == Some(Popup::Playlist) {
+                if let Some(row) = app.popup_hit(lx, ly) {
+                    let pl_idx = match app.popup_view.as_ref().and_then(|pv| pv.model.rows.get(row)) {
+                        Some(RowKind::PlItem(i)) => Some(*i),
+                        _ => None,
+                    };
+                    if let Some(idx) = pl_idx {
+                        app.handle_action(Action::PlPlay(idx));
+                        app.needs_repaint = true;
+                        app.flush();
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            app.popup_wheel(wheel_delta(wp));
+            0
+        }
+        WM_KEYDOWN => {
+            let ctrl = key_down(VK_CONTROL as i32);
+            let shift = key_down(VK_SHIFT as i32);
+            if app.handle_key(wp, ctrl, shift) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
+        WM_DROPFILES => {
+            let files = dropped_files(lp as *mut std::ffi::c_void);
+            if app.popup == Some(Popup::Playlist) {
+                let n = app.add_paths(files.into_iter().map(PathBuf::from).collect());
+                app.toast(format!("Added {n} item(s)"));
+                app.popup = Some(Popup::Playlist);
+                app.needs_repaint = true;
+                app.flush();
+            } else {
+                app.open_paths(files.into_iter().map(PathBuf::from).collect());
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+struct CliArgs {
+    files: Vec<PathBuf>,
+    fullscreen: bool,
+    mute: bool,
+    loop_file: bool,
+    hide_controls: bool,
+    force_controls: bool,
+    quit_after_secs: u64,
+    stats_log: Option<String>,
+    hwdec: Option<String>,
+    capture: Option<String>,
+    capture_delay_ms: u64,
+    debug: Option<String>,
+    selftest: bool,
+}
+
+fn parse_cli() -> CliArgs {
+    let mut a = CliArgs {
+        files: Vec::new(),
+        fullscreen: false,
+        mute: false,
+        loop_file: false,
+        hide_controls: false,
+        force_controls: false,
+        quit_after_secs: 0,
+        stats_log: None,
+        hwdec: None,
+        capture: None,
+        capture_delay_ms: 3000,
+        debug: None,
+        selftest: false,
+    };
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--theme" || arg == "--lang" {
+            args.next(); // host launch preferences; look.json wins when present
+            continue;
+        }
+        if arg == "--selftest" {
+            a.selftest = true;
+        } else if let Some(v) = arg.strip_prefix("--debug=") {
+            a.debug = Some(v.into());
+        } else if let Some(v) = arg.strip_prefix("--capture=") {
+            a.capture = Some(v.into());
+        } else if let Some(v) = arg.strip_prefix("--capture-delay=") {
+            a.capture_delay_ms = v.parse().unwrap_or(3000);
+        } else if let Some(v) = arg.strip_prefix("--quit-after=") {
+            a.quit_after_secs = v.parse().unwrap_or(0);
+        } else if let Some(v) = arg.strip_prefix("--stats-log=") {
+            a.stats_log = Some(v.into());
+        } else if let Some(v) = arg.strip_prefix("--hwdec=") {
+            a.hwdec = Some(v.into());
+        } else if arg == "--fullscreen" {
+            a.fullscreen = true;
+        } else if arg == "--mute" {
+            a.mute = true;
+        } else if arg == "--loop" {
+            a.loop_file = true;
+        } else if arg == "--force-controls" {
+            a.force_controls = true;
+        } else if arg == "--hide-controls" {
+            a.hide_controls = true;
+        } else if arg.starts_with("--") {
+            // Unknown flag (host launch args etc.): ignore.
+        } else {
+            a.files.push(PathBuf::from(arg));
+        }
+    }
+    a
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--uninstall") {
+        unregister_open_with();
+        return;
+    }
+    register_open_with();
+    let cli = parse_cli();
+    let mut settings = Settings::load();
+    if let Some(hw) = &cli.hwdec {
+        settings.hwdec = hw.clone();
+    }
+    unsafe {
+        // Per-monitor DPI awareness v2.
+        SetProcessDpiAwarenessContext(-4);
+        let inst = GetModuleHandleW(std::ptr::null());
+        let cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+        let black = CreateSolidBrush(0x0000_0000);
+        let main_class = wide("RustMPCMain");
+        let strip_class = wide("RustMPCStrip");
+        let popup_class = wide("RustMPCPopup");
+        for (class, proc_) in [
+            (&main_class, main_proc as WndProc),
+            (&strip_class, strip_proc as WndProc),
+            (&popup_class, popup_proc as WndProc),
+        ] {
+            let wc = WndClassW {
+                style: CS_DBLCLKS,
+                lpfn_wnd_proc: Some(proc_),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: inst,
+                h_icon: LoadIconW(inst, 1), // embedded app icon (assets/app.rc)
+                h_cursor: cursor,
+                hbr_background: black,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        }
+
+        let (x, y) = if settings.window_x >= 0 && settings.window_y >= 0 {
+            (settings.window_x, settings.window_y)
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+        let title = wide("RustMPC");
+        let main_wnd = CreateWindowExW(
+            0,
+            main_class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x,
+            y,
+            settings.window_w.max(640),
+            settings.window_h.max(400),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        let video_wnd = CreateWindowExW(
+            0,
+            main_class.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1280,
+            720,
+            main_wnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let top_wnd = CreateWindowExW(
+            ex,
+            strip_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            main_wnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        let bottom_wnd = CreateWindowExW(
+            ex,
+            strip_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            main_wnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        let popup_wnd = CreateWindowExW(
+            ex,
+            popup_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            main_wnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        // Second popup surface: playlist context menu floats over the
+        // playlist panel (popup_wnd) instead of replacing it.
+        let popup2_wnd = CreateWindowExW(
+            ex,
+            popup_class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            main_wnd,
+            std::ptr::null_mut(),
+            inst,
+            std::ptr::null_mut(),
+        );
+        for w in [main_wnd, video_wnd, top_wnd, bottom_wnd, popup_wnd, popup2_wnd] {
+            DragAcceptFiles(w, 1);
+        }
+        let margins = Margins { cx_left_width: 0, cx_right_width: 0, cy_top_height: 0, cy_bottom_height: 1 };
+        DwmExtendFrameIntoClientArea(main_wnd, &margins);
+        SetWindowPos(
+            main_wnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+
+        let libmpv = settings::find_libmpv(&settings);
+        let hw_mode = HwMode::from_str(&settings.hwdec);
+        let player = match Player::new(&libmpv, video_wnd as isize, hw_mode) {
+            Ok(p) => p,
+            Err(e) => {
+                let text = wide(&format!("{e}\n\nRustMPC needs libmpv-2.dll next to the exe or set in settings."));
+                let caption = wide("RustMPC");
+                MessageBoxW(main_wnd, text.as_ptr(), caption.as_ptr(), 0x10);
+                return;
+            }
+        };
+        // Subclass the video window on top of mpv's proc.
+        let orig = GetWindowLongPtrW(video_wnd, GWLP_WNDPROC);
+        let orig_video_proc: Option<WndProc> = if orig != 0 { Some(std::mem::transmute(orig)) } else { None };
+        SetWindowLongPtrW(video_wnd, GWLP_WNDPROC, video_proc as WndProc as isize);
+
+        let mut overlay = match Overlay::new(top_wnd, bottom_wnd, popup_wnd, popup2_wnd) {
+            Ok(o) => o,
+            Err(e) => {
+                let text = wide(&format!("Overlay init failed: {e}"));
+                let caption = wide("RustMPC");
+                MessageBoxW(main_wnd, text.as_ptr(), caption.as_ptr(), 0x10);
+                return;
+            }
+        };
+        overlay.scale = dpi_scale(main_wnd);
+
+        let stats_log = cli
+            .stats_log
+            .as_ref()
+            .map(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).expect("stats log"));
+
+        let app = Box::new(App {
+            settings,
+            player: Some(player),
+            overlay: Some(overlay),
+            main_wnd,
+            video_wnd,
+            top_wnd,
+            bottom_wnd,
+            popup_wnd,
+            popup2_wnd,
+            orig_video_proc,
+            playlist: Vec::new(),
+            pl_selected: Vec::new(),
+            pl_anchor: 0,
+            pl_menu_pos: (0.0, 0.0),
+            repeat_mode: 0,
+            playlist_path: None,
+            menu_pos: (8.0, 42.0),
+            eof_handled: false,
+        overlay_state: -1,
+            pl_show_durations: true,
+            pl_hide_missing: false,
+            playlist_name: String::new(),
+            pending_subtitle: None,
+            pl_props: None,
+            index: 0,
+            idle: true,
+            info: MediaInfo::default(),
+            popup: None,
+            scroll: 0.0,
+            popup_view: None,
+            pl_menu: None,
+            pl_menu_scroll: 0.0,
+            pl_menu_view: None,
+            layout: None,
+            w_log: 1280.0,
+            hover: None,
+            pressed: None,
+            press_strip: 0,
+            drag: None,
+            drag_frac: None,
+            hover_seek: None,
+            hover_since: Instant::now(),
+            tip_shown: false,
+            hover_cursor: 0,
+            last_seek_send: Instant::now(),
+            controls_visible: true,
+            force_hide_controls: cli.hide_controls,
+            force_show_controls: cli.force_controls,
+            last_mouse_move: Instant::now(),
+            last_cursor: cursor_pos(),
+            fullscreen: false,
+            saved_rect: Rect::default(),
+            osd: None,
+
+            mirrored: false,
+            on_top: false,
+            skip: None,
+            needs_repaint: true,
+            idle_open_hover: false,
+            last_cw: 0,
+            last_ch: 0,
+            last_scale: 0.0,
+            tick_count: 0,
+            started: Instant::now(),
+            quit_after_secs: cli.quit_after_secs,
+            stats_log,
+            pending_single_click: None,
+            load_time: Instant::now(),
+            capture_path: cli.capture.clone(),
+            capture_delay_ms: cli.capture_delay_ms,
+            capture_done: false,
+            capture_stage: 0,
+            debug_mode: cli.debug.clone(),
+            selftest: cli.selftest,
+            selftest_step: 0,
+            st_muted0: false,
+        });
+        let app_ptr = Box::into_raw(app);
+        APP.store(app_ptr, Ordering::SeqCst);
+        let app = &mut *app_ptr;
+
+        // Apply persisted playback settings.
+        app.player().set_volume(app.settings.volume);
+        app.player().set_mute(app.settings.muted || cli.mute);
+        app.player().set_speed(app.settings.speed);
+        if cli.loop_file {
+            app.repeat_mode = 2;
+            app.player().set_loop_file(true);
+        }
+        if !app.settings.sub_lang.is_empty() {
+            let lang = app.settings.sub_lang.clone();
+            app.player().set_prop("slang", &lang);
+        }
+
+        if cli.files.is_empty() {
+            unsafe { ShowWindow(video_wnd, SW_HIDE) };
+        }
+        ShowWindow(main_wnd, if app.settings.maximized { SW_MAXIMIZE } else { SW_SHOW });
+        UpdateWindow(main_wnd);
+        app.layout();
+        SetFocus(main_wnd);
+        if cli.fullscreen {
+            app.toggle_fullscreen();
+        }
+        if !cli.files.is_empty() {
+            app.open_paths(cli.files.clone());
+        }
+        SetTimer(main_wnd, 1, 100, std::ptr::null_mut());
+        app.needs_repaint = true;
+        app.flush();
+
+        let mut msg: Msg = std::mem::zeroed();
+        loop {
+            let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+            if r <= 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Save settings + window placement.
+        let app = &mut *app_ptr;
+        if !app.fullscreen {
+            let mut rc = Rect::default();
+            GetWindowRect(main_wnd, &mut rc);
+            app.settings.maximized = IsZoomed(main_wnd) != 0;
+            if !app.settings.maximized {
+                app.settings.window_x = rc.left;
+                app.settings.window_y = rc.top;
+                app.settings.window_w = rc.w();
+                app.settings.window_h = rc.h();
+            }
+        }
+        app.settings.volume = app.player().volume();
+        app.settings.speed = app.player().speed();
+        app.settings.save();
+
+        APP.store(std::ptr::null_mut(), Ordering::SeqCst);
+        let mut app = Box::from_raw(app_ptr);
+        // Drop overlay (D2D resources) and player before destroying windows.
+        app.overlay = None;
+        app.player = None;
+        DestroyWindow(popup2_wnd);
+        DestroyWindow(popup_wnd);
+        DestroyWindow(bottom_wnd);
+        DestroyWindow(top_wnd);
+        DestroyWindow(video_wnd);
+        DestroyWindow(main_wnd);
+    }
+}

@@ -1,0 +1,125 @@
+//! Plain-text settings in %APPDATA%\RustMPC\settings.txt (key=value).
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub hwdec: String,
+    pub subtitles_on: bool,
+    pub sub_lang: String,
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_w: i32,
+    pub window_h: i32,
+    pub maximized: bool,
+    pub libmpv_path: String,
+    pub last_folder: String,
+    pub scroll_seek_secs: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            volume: 80.0,
+            muted: false,
+            speed: 1.0,
+            hwdec: "d3d11va".into(),
+            subtitles_on: true,
+            sub_lang: String::new(),
+            window_x: -1,
+            window_y: -1,
+            window_w: 1280,
+            window_h: 720,
+            maximized: false,
+            libmpv_path: String::new(),
+            last_folder: String::new(),
+            scroll_seek_secs: 10.0,
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RUSTMPC_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(appdata).join("RustMPC")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.txt")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s = Settings::default();
+        let Ok(text) = std::fs::read_to_string(settings_path()) else {
+            return s;
+        };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "volume" => s.volume = v.parse().unwrap_or(s.volume),
+                "muted" => s.muted = v == "yes",
+                "speed" => s.speed = v.parse().unwrap_or(s.speed),
+                "hwdec" => s.hwdec = v.into(),
+                "subtitles_on" => s.subtitles_on = v == "yes",
+                "sub_lang" => s.sub_lang = v.into(),
+                "window_x" => s.window_x = v.parse().unwrap_or(-1),
+                "window_y" => s.window_y = v.parse().unwrap_or(-1),
+                "window_w" => s.window_w = v.parse().unwrap_or(1280),
+                "window_h" => s.window_h = v.parse().unwrap_or(720),
+                "maximized" => s.maximized = v == "yes",
+                "libmpv_path" => s.libmpv_path = v.into(),
+                "last_folder" => s.last_folder = v.into(),
+                "scroll_seek_secs" => s.scroll_seek_secs = v.parse().unwrap_or(10.0),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let text = format!(
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\n",
+            self.volume,
+            if self.muted { "yes" } else { "no" },
+            self.speed,
+            self.hwdec,
+            if self.subtitles_on { "yes" } else { "no" },
+            self.sub_lang,
+            self.window_x,
+            self.window_y,
+            self.window_w,
+            self.window_h,
+            if self.maximized { "yes" } else { "no" },
+            self.libmpv_path,
+            self.last_folder,
+            self.scroll_seek_secs,
+        );
+        let _ = std::fs::write(settings_path(), text);
+    }
+}
+
+/// Find libmpv-2.dll: settings override, then next to the exe, then the
+/// known bundle location on this PC (Stage 5 will pin our own build).
+pub fn find_libmpv(settings: &Settings) -> String {
+    if !settings.libmpv_path.is_empty() && std::path::Path::new(&settings.libmpv_path).exists() {
+        return settings.libmpv_path.clone();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("libmpv-2.dll");
+            if candidate.exists() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    r"L:\New folder\Compressed\RustMediaPlayer-windows\libmpv-2.dll".into()
+}

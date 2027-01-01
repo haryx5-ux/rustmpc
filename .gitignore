@@ -1,0 +1,19 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# Local-only working material (not part of the product)
+/reference/
+/spike/
+/docs/
+/packaging/
+/.perch/
+/.workbuddy-ai/
+
+# Binaries and archives are release artifacts, never committed
+*.zip
+*.7z
+*.dll
+*.exe
+*.log
+*.bmp

@@ -1,0 +1,85 @@
+# RustMPC
+
+![RustMPC](crates/app/assets/rustmpc.png)
+
+**A sleek Windows media player in Rust, dedicated to cloning the MPC experience** —
+MPC-class CPU and memory use, a modern glass UI, and playback that works out of
+the box. No ffmpeg to install, nothing to configure: unzip and play.
+
+> Beta (v0.3.2). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+
+## Why
+
+Classic MPC players are still the efficiency benchmark: hardware decoding,
+zero-copy presentation, an interface that costs nothing while a film plays.
+RustMPC rebuilds that formula in Rust:
+
+- **Zero-copy D3D11 hardware decoding** (DXVA2/software fallback) via libmpv's
+  native video window — frames never touch system RAM or the UI.
+- **Native Direct2D/DirectWrite overlay** — frameless glass title/control bars
+  that repaint on demand only. No browser engine, no GPU UI framework.
+- Measured on a 2016 AMD A12 iGPU laptop, 1080x1920 H.264 fullscreen:
+  **~4.0% total CPU**, on par with MPC-BE on the same file, controls hidden
+  or visible. Idle: 0% CPU.
+
+## Features
+
+- Video + music playback, mixed playlists
+- **MPC playlist files**: `.mpcpl` (open, edit, save, save-as), `.m3u/.m3u8`,
+  `.pls` — per-item subtitles attached, missing files marked and skipped
+- Full playlist panel: multi-select, shuffle, sort, copy/paste (files or text),
+  move, remove, add containing folder, item properties, save thumbnail
+- Repeat button cycles: off / repeat playlist / repeat one / shuffle
+- MPC-style right-click menu with submenus (Play, Playlist, Audio, Subtitles,
+  Chapters, Speed, View)
+- Subtitle/audio track + delay, chapters, aspect ratio, rotate, mirror,
+  always-on-top, screenshot, frame step, playback speed
+- Scroll on the seek bar seeks (step configurable, default 10 s);
+  scroll on volume adjusts volume
+- Taskbar overlay badge: green play / amber pause, like MPC
+- Windows "Open with" registration (per-user); `--uninstall` removes it
+- Follows the rustyfiles appearance file (`look.json` accent) when installed
+  as a rustyfiles add-on; otherwise uses the Windows accent colour
+- Settings in `%APPDATA%\RustMPC\settings.txt`
+
+## Download
+
+Grab `rustmpc-<version>-x64.zip` from Releases, unzip anywhere, run
+`rustmpc.exe`. The zip bundles `libmpv-2.dll` (LGPL build, see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)) — you may replace it with
+any compatible libmpv build.
+
+Also available in the **rustyfiles Add-on store** (Settings > Add-ons),
+where updates and removal are managed for you.
+
+## Build from source
+
+Requirements: Rust (MSVC toolchain), Windows SDK (for `rc.exe`, icon embed).
+
+```powershell
+cargo build --release
+```
+
+The binary expects `libmpv-2.dll` beside it (or set `libmpv_path` in
+settings). Release CI downloads a pinned LGPL libmpv build, verifies its
+SHA-256, and packages the zip.
+
+## Roadmap
+
+- Library: picked-folder scan, grid/list, search, resume position
+- Music mode
+- Single-instance, file associations, mini-player
+- YouTube/online links and picture viewer (later phases)
+
+## Privacy
+
+RustMPC makes no network requests, has no telemetry, no accounts, no
+self-update. Everything stays on your machine. Removing it: delete the
+folder; run `rustmpc.exe --uninstall` first to remove the "Open with"
+registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete
+them.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Bundled libmpv is LGPL; see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

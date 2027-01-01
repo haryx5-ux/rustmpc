@@ -1,0 +1,21 @@
+[package]
+name = "rustmpc"
+version = "0.3.2"
+edition = "2021"
+description = "RustMPC — sleek Windows media player, MPC-class efficiency"
+
+[[bin]]
+name = "RustMPC"
+path = "src/main.rs"
+
+[dependencies]
+rustmpc-engine = { path = "../engine" }
+windows = { version = "0.57", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Foundation_Numerics",
+] }

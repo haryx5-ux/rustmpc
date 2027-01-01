@@ -1,0 +1,42 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release
+      - name: Fetch pinned LGPL libmpv
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-31-26d96d4092/mpv-dev-lgpl-x86_64-20261231-git-26d96d4092.7z'
+          Invoke-WebRequest -Uri $url -OutFile libmpv.7z
+          $hash = (Get-FileHash libmpv.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '701a6a094c39c90fb9d85b6a5c01bf43f2f0b01529b8c5fc6e27ea8ceeaffbe7') { throw "libmpv hash mismatch: $hash" }
+          tar -xf libmpv.7z libmpv-2.dll
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/RustMPC.exe dist/rustmpc.exe
+          Copy-Item libmpv-2.dll dist/
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES.md, README.md dist/
+          Copy-Item crates/app/assets/rustmpc.png dist/
+          Compress-Archive -Path dist/* -DestinationPath "rustmpc-$version-x64.zip" -CompressionLevel Optimal
+          Get-Item "rustmpc-$version-x64.zip" | ForEach-Object { "$($_.Name) $($_.Length)" }
+          (Get-FileHash "rustmpc-$version-x64.zip" -Algorithm SHA256).Hash.ToLower()
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: rustmpc-*-x64.zip
+          generate_release_notes: true

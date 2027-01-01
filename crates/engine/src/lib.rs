@@ -1,0 +1,482 @@
+//! RustMPC playback engine.
+//!
+//! Own minimal libmpv FFI (dynamic loading, no link-time dependency).
+//! Presentation is native D3D11: mpv renders into a child window (`wid`)
+//! with `vo=gpu-next`, `gpu-api=d3d11`, hardware decoding `d3d11va`
+//! (zero-copy) with `dxva2` then software fallback.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+
+type MpvHandle = *mut c_void;
+
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct Api {
+    create: unsafe extern "C" fn() -> MpvHandle,
+    set_option: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+    initialize: unsafe extern "C" fn(MpvHandle) -> c_int,
+    command: unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int,
+    set_property: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+    get_property_string: unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
+    wait_event: unsafe extern "C" fn(MpvHandle, f64) -> *mut MpvEvent,
+    terminate_destroy: unsafe extern "C" fn(MpvHandle),
+    client_api_version: unsafe extern "C" fn() -> u64,
+}
+
+impl Api {
+    fn load(path: &str) -> Result<Api, String> {
+        unsafe {
+            let dll = LoadLibraryW(wide(path).as_ptr());
+            if dll.is_null() {
+                return Err(format!("could not load libmpv: {path}"));
+            }
+            macro_rules! sym {
+                ($name:literal) => {{
+                    let p = GetProcAddress(dll, concat!($name, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return Err(format!("libmpv missing export {}", $name));
+                    }
+                    std::mem::transmute(p)
+                }};
+            }
+            Ok(Api {
+                create: sym!("mpv_create"),
+                set_option: sym!("mpv_set_option_string"),
+                initialize: sym!("mpv_initialize"),
+                command: sym!("mpv_command"),
+                set_property: sym!("mpv_set_property_string"),
+                get_property_string: sym!("mpv_get_property_string"),
+                free: sym!("mpv_free"),
+                wait_event: sym!("mpv_wait_event"),
+                terminate_destroy: sym!("mpv_terminate_destroy"),
+                client_api_version: sym!("mpv_client_api_version"),
+            })
+        }
+    }
+}
+
+/// Hardware decoding modes, best first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HwMode {
+    D3d11va,
+    Dxva2,
+    D3d11vaCopy,
+    Software,
+}
+
+impl HwMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HwMode::D3d11va => "d3d11va",
+            HwMode::Dxva2 => "dxva2",
+            HwMode::D3d11vaCopy => "d3d11va-copy",
+            HwMode::Software => "no",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            HwMode::D3d11va => "D3D11VA (zero-copy)",
+            HwMode::Dxva2 => "DXVA2",
+            HwMode::D3d11vaCopy => "D3D11VA copy-back",
+            HwMode::Software => "Software",
+        }
+    }
+    pub fn from_str(s: &str) -> HwMode {
+        match s {
+            "dxva2" => HwMode::Dxva2,
+            "d3d11va-copy" => HwMode::D3d11vaCopy,
+            "no" | "software" => HwMode::Software,
+            _ => HwMode::D3d11va,
+        }
+    }
+    pub const ALL: [HwMode; 4] = [
+        HwMode::D3d11va,
+        HwMode::Dxva2,
+        HwMode::D3d11vaCopy,
+        HwMode::Software,
+    ];
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Track {
+    pub id: i64,
+    pub kind: String, // "video" | "audio" | "sub"
+    pub title: String,
+    pub lang: String,
+    pub codec: String,
+    pub selected: bool,
+    pub external: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Chapter {
+    pub title: String,
+    pub time: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MediaInfo {
+    pub title: String,
+    pub duration: f64,
+    pub width: i64,
+    pub height: i64,
+    pub fps: f64,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub hwdec_current: String,
+    pub tracks: Vec<Track>,
+    pub chapters: Vec<Chapter>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Shutdown,
+    EndFileEof,
+    EndFileError,
+    FileLoaded,
+    Other(i32),
+}
+pub struct Player {
+    api: Api,
+    handle: MpvHandle,
+    pub hw_mode: HwMode,
+    hw_fallback_stage: u8, // 0 = unverified, 1 = tried dxva2, 2 = settled
+    pub api_version: (u64, u64),
+}
+
+// The handle is only used from the UI thread.
+unsafe impl Send for Player {}
+
+impl Player {
+    /// Create a player rendering into `wid` (a Win32 HWND as isize).
+    pub fn new(libmpv_path: &str, wid: isize, hw_mode: HwMode) -> Result<Player, String> {
+        let api = Api::load(libmpv_path)?;
+        let ver = unsafe { (api.client_api_version)() };
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return Err("mpv_create failed".into());
+        }
+        let p = Player {
+            api,
+            handle,
+            hw_mode,
+            hw_fallback_stage: 0,
+            api_version: (ver >> 16, ver & 0xffff),
+        };
+        let wid_s = wid.to_string();
+        for (k, v) in [
+            ("wid", wid_s.as_str()),
+            ("vo", "gpu-next"),
+            ("gpu-api", "d3d11"),
+            ("hwdec", hw_mode.as_str()),
+            ("osc", "no"),
+            ("idle", "yes"),
+            ("keep-open", "yes"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("cursor-autohide", "2000"),
+            ("terminal", "no"),
+            ("volume-max", "130"),
+            ("sub-auto", "fuzzy"),
+            ("audio-file-auto", "fuzzy"),
+            // Memory diet: mpv defaults cache far more than local playback needs.
+            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-back-bytes", "16MiB"),
+            ("demuxer-readahead-secs", "5"),
+        ] {
+            p.opt(k, v);
+        }
+        let rc = unsafe { (p.api.initialize)(p.handle) };
+        if rc < 0 {
+            return Err(format!("mpv_initialize failed ({rc})"));
+        }
+        Ok(p)
+    }
+
+    fn opt(&self, k: &str, v: &str) {
+        let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+        unsafe { (self.api.set_option)(self.handle, k.as_ptr(), v.as_ptr()); }
+    }
+
+    pub fn prop(&self, k: &str) -> String {
+        let kc = CString::new(k).unwrap();
+        unsafe {
+            let ptr = (self.api.get_property_string)(self.handle, kc.as_ptr());
+            if ptr.is_null() {
+                return String::new();
+            }
+            let s = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            (self.api.free)(ptr as *mut c_void);
+            s
+        }
+    }
+
+    pub fn prop_f64(&self, k: &str) -> f64 {
+        self.prop(k).parse().unwrap_or(0.0)
+    }
+    pub fn prop_i64(&self, k: &str) -> i64 {
+        self.prop(k).parse().unwrap_or(0)
+    }
+    pub fn prop_bool(&self, k: &str) -> bool {
+        self.prop(k) == "yes"
+    }
+
+    pub fn set_prop(&self, k: &str, v: &str) {
+        let (k, v) = (CString::new(k).unwrap(), CString::new(v).unwrap());
+        unsafe { (self.api.set_property)(self.handle, k.as_ptr(), v.as_ptr()); }
+    }
+
+    pub fn cmd(&self, args: &[&str]) {
+        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe { (self.api.command)(self.handle, ptrs.as_ptr()); }
+    }
+
+    // ---- transport ----
+    pub fn load_file(&mut self, path: &str) {
+        self.hw_fallback_stage = 0;
+        self.cmd(&["loadfile", path, "replace"]);
+        // A paused predecessor (keep-open=yes pauses at EOF; a user pressing
+        // Next while paused) must not carry into the next file. loadfile
+        // alone leaves `pause=yes` set, so the next file sat paused.
+        self.set_pause(false);
+    }
+    pub fn stop(&self) {
+        self.cmd(&["stop"]);
+    }
+    pub fn toggle_pause(&self) {
+        self.cmd(&["cycle", "pause"]);
+    }
+    pub fn set_pause(&self, pause: bool) {
+        self.set_prop("pause", if pause { "yes" } else { "no" });
+    }
+    pub fn eof_reached(&self) -> bool {
+        self.prop_bool("eof-reached")
+    }
+    pub fn paused(&self) -> bool {
+        self.prop_bool("pause")
+    }
+    pub fn position(&self) -> f64 {
+        self.prop_f64("time-pos")
+    }
+    pub fn duration(&self) -> f64 {
+        self.prop_f64("duration")
+    }
+    pub fn seek_rel(&self, secs: f64) {
+        self.cmd(&["seek", &format!("{secs}")]);
+    }
+    pub fn seek_abs(&self, secs: f64) {
+        self.cmd(&["seek", &format!("{secs}"), "absolute"]);
+    }
+    /// Quick seek to the nearest keyframe (used while dragging the seek bar).
+    pub fn seek_keyframe(&self, secs: f64) {
+        self.cmd(&["seek", &format!("{secs}"), "absolute+keyframes"]);
+    }
+    pub fn frame_step(&self) {
+        self.cmd(&["frame-step"]);
+    }
+    pub fn frame_back_step(&self) {
+        self.cmd(&["frame-back-step"]);
+    }
+    pub fn volume(&self) -> f64 {
+        self.prop_f64("volume")
+    }
+    pub fn set_volume(&self, v: f64) {
+        self.set_prop("volume", &format!("{}", v.clamp(0.0, 130.0)));
+    }
+    pub fn muted(&self) -> bool {
+        self.prop_bool("mute")
+    }
+    pub fn set_mute(&self, m: bool) {
+        self.set_prop("mute", if m { "yes" } else { "no" });
+    }
+    pub fn speed(&self) -> f64 {
+        let s = self.prop_f64("speed");
+        if s > 0.0 { s } else { 1.0 }
+    }
+    pub fn set_speed(&self, s: f64) {
+        self.set_prop("speed", &format!("{}", s.clamp(0.1, 4.0)));
+    }
+    pub fn set_loop_file(&self, on: bool) {
+        self.set_prop("loop-file", if on { "inf" } else { "no" });
+    }
+    pub fn ab_loop(&self) {
+        self.cmd(&["ab-loop"]);
+    }
+
+    // ---- tracks / chapters ----
+    pub fn select_audio(&self, id: i64) {
+        self.set_prop("aid", &id.to_string());
+    }
+    pub fn select_sub(&self, id: Option<i64>) {
+        match id {
+            Some(id) => self.set_prop("sid", &id.to_string()),
+            None => self.set_prop("sid", "no"),
+        }
+    }
+    pub fn sub_delay(&self) -> f64 {
+        self.prop_f64("sub-delay")
+    }
+    pub fn set_sub_delay(&self, v: f64) {
+        self.set_prop("sub-delay", &format!("{v}"));
+    }
+    pub fn audio_delay(&self) -> f64 {
+        self.prop_f64("audio-delay")
+    }
+    pub fn set_audio_delay(&self, v: f64) {
+        self.set_prop("audio-delay", &format!("{v}"));
+    }
+    pub fn set_aspect_override(&self, v: &str) {
+        self.set_prop("video-aspect-override", v);
+    }
+    pub fn cycle_rotate(&self) {
+        self.rotate_by(90);
+    }
+    /// Rotate by `delta` degrees (multiple of 90), wrapping into 0..360.
+    pub fn rotate_by(&self, delta: i64) {
+        let cur = self.prop_i64("video-rotate").clamp(0, 359);
+        self.set_prop("video-rotate", &((cur + delta).rem_euclid(360)).to_string());
+    }
+    pub fn rotate_deg(&self) -> i64 {
+        self.prop_i64("video-rotate").rem_euclid(360)
+    }
+    /// Mirror the picture left-right via the `mirror` video filter.
+    pub fn set_mirror(&self, on: bool) {
+        self.set_prop("vf", if on { "mirror" } else { "" });
+    }
+    pub fn screenshot(&self) {
+        self.cmd(&["screenshot"]);
+    }
+
+    pub fn media_info(&self) -> MediaInfo {
+        let mut info = MediaInfo {
+            title: self.prop("media-title"),
+            duration: self.duration(),
+            width: self.prop_i64("width"),
+            height: self.prop_i64("height"),
+            fps: self.prop_f64("container-fps"),
+            video_codec: self.prop("video-codec"),
+            audio_codec: self.prop("audio-codec"),
+            hwdec_current: self.prop("hwdec-current"),
+            ..Default::default()
+        };
+        let n = self.prop_i64("track-list/count");
+        for i in 0..n {
+            let base = format!("track-list/{i}");
+            info.tracks.push(Track {
+                id: self.prop_i64(&format!("{base}/id")),
+                kind: self.prop(&format!("{base}/type")),
+                title: self.prop(&format!("{base}/title")),
+                lang: self.prop(&format!("{base}/lang")),
+                codec: self.prop(&format!("{base}/codec")),
+                selected: self.prop_bool(&format!("{base}/selected")),
+                external: self.prop_bool(&format!("{base}/external")),
+            });
+        }
+        let cn = self.prop_i64("chapter-list/count");
+        for i in 0..cn {
+            info.chapters.push(Chapter {
+                title: self.prop(&format!("chapter-list/{i}/title")),
+                time: self.prop_f64(&format!("chapter-list/{i}/time")),
+            });
+        }
+        info
+    }
+
+    /// Verify hardware decoding actually engaged for the current file.
+    /// Call ~1s after load and periodically. Returns a note when a
+    /// fallback step was taken.
+    pub fn verify_hwdec(&mut self) -> Option<String> {
+        if self.hw_mode == HwMode::Software || self.hw_fallback_stage >= 2 {
+            return None;
+        }
+        let current = self.prop("hwdec-current");
+        if current.is_empty() {
+            return None; // not loaded yet
+        }
+        if current != "no" {
+            self.hw_fallback_stage = 2;
+            return None;
+        }
+        // Hardware decoding did not engage.
+        if self.hw_mode == HwMode::D3d11va && self.hw_fallback_stage == 0 {
+            self.hw_fallback_stage = 1;
+            self.set_prop("hwdec", HwMode::Dxva2.as_str());
+            return Some("d3d11va did not engage; trying dxva2".into());
+        }
+        self.hw_fallback_stage = 2;
+        Some(format!("hardware decoding unavailable for this file; software decode (requested {})", self.hw_mode.as_str()))
+    }
+
+    pub fn set_hw_mode(&mut self, mode: HwMode) {
+        self.hw_mode = mode;
+        self.hw_fallback_stage = 0;
+        self.set_prop("hwdec", mode.as_str());
+    }
+
+    /// Drain pending mpv events (non-blocking).
+    pub fn poll_events(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            let ev = unsafe { (self.api.wait_event)(self.handle, 0.0) };
+            if ev.is_null() {
+                break;
+            }
+            let (id, data) = unsafe { ((*ev).event_id, (*ev).data) };
+            match id {
+                0 => break, // MPV_EVENT_NONE
+                1 => out.push(Event::Shutdown),
+                7 => {
+                    // MPV_EVENT_END_FILE; reason 0 = eof, 2 = stop, 4 = error
+                    let reason = if data.is_null() {
+                        -1
+                    } else {
+                        unsafe { (*(data as *const MpvEventEndFile)).reason }
+                    };
+                    match reason {
+                        0 => out.push(Event::EndFileEof),
+                        4 => out.push(Event::EndFileError),
+                        _ => {}
+                    }
+                }
+                8 => out.push(Event::FileLoaded),
+                other => out.push(Event::Other(other)),
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        unsafe { (self.api.terminate_destroy)(self.handle) };
+    }
+}
+

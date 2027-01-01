@@ -1,0 +1,5 @@
+[package]
+name = "rustmpc-engine"
+version = "0.2.0"
+edition = "2021"
+description = "RustMPC playback engine: own minimal libmpv FFI, D3D11VA zero-copy"
