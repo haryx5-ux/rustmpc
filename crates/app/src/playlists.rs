@@ -147,6 +147,53 @@ pub fn collect_from(created: &Path, folders: &[PathBuf], history: &[(PathBuf, u6
     out
 }
 
+/// Recently played media files (video + music), newest first.
+#[derive(Clone)]
+pub struct RecentItem {
+    pub path: PathBuf,
+    pub ts: u64,
+}
+
+#[derive(Default)]
+pub struct RecentStore {
+    pub items: Vec<RecentItem>,
+}
+
+fn recent_path() -> PathBuf {
+    config_dir().join("recent.txt")
+}
+
+impl RecentStore {
+    pub fn load() -> RecentStore {
+        let mut s = RecentStore::default();
+        if let Ok(text) = std::fs::read_to_string(recent_path()) {
+            for line in text.lines() {
+                if let Some((ts, p)) = line.split_once('\t') {
+                    s.items.push(RecentItem { path: PathBuf::from(p), ts: ts.parse().unwrap_or(0) });
+                }
+            }
+        }
+        s
+    }
+
+    pub fn record(&mut self, path: &Path) {
+        let key = path.to_string_lossy().to_lowercase();
+        self.items.retain(|i| i.path.to_string_lossy().to_lowercase() != key);
+        self.items.insert(0, RecentItem { path: path.to_path_buf(), ts: crate::library::now_secs().max(0) as u64 });
+        self.items.truncate(60);
+        let dir = config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let mut out = String::new();
+        for i in &self.items {
+            out.push_str(&format!("{}\t{}\n", i.ts, i.path.display()));
+        }
+        let tmp = dir.join("recent.txt.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, recent_path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -101,6 +101,35 @@ pub enum Popup {
     Nav,
     /// Right playlists manager panel (docked, cuts the video area).
     Playlists,
+    /// Home landing (full overlay; startup screen).
+    Home,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HomeHit {
+    Close,
+    OpenFile,
+    AddFolder,
+    OpenLibrary,
+    OpenPlaylists,
+    Entry(usize),
+    Recent(usize),
+    FolderToggle(usize),
+    Playlist(usize),
+}
+
+pub struct HomeView<'a> {
+    pub entries: &'a [LibEntry],
+    pub continue_idx: &'a [usize],
+    pub fav_idx: &'a [usize],
+    pub recent: &'a [crate::playlists::RecentItem],
+    pub folders: &'a [PathBuf],
+    pub folder_expanded: &'a [bool],
+    pub playlists: &'a [crate::playlists::PlsEntry],
+    pub thumbs: &'a ThumbMap,
+    pub hover: Option<HomeHit>,
+    pub scroll: f32,
+    pub playing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -216,6 +245,7 @@ pub struct Snapshot<'a> {
     pub lib: Option<LibView<'a>>,
     pub nav: Option<NavView>,
     pub pls: Option<PlsView<'a>>,
+    pub home: Option<HomeView<'a>>,
 }
 
 // ── Layout constants (logical px) ─────────────────────────────────────────────
@@ -1580,7 +1610,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         },
         Popup::PlaylistProps => props_model(snap),
         // Library is drawn/hit-tested by draw_library/lib_hit, not rows.
-        Popup::Library | Popup::Nav | Popup::Playlists => PopupModel { width: 0.0, rows: Vec::new() },
+        Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => PopupModel { width: 0.0, rows: Vec::new() },
     }
 }
 
@@ -2126,6 +2156,299 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
                 }
             }
             _ => {}
+        }
+    }
+    g.pop_clip();
+}
+
+// ── Home landing ─────────────────────────────────────────────────────────────
+
+struct HomeSection {
+    title: String,
+    y: f32,
+    action: Option<(HomeHit, &'static str)>,
+}
+
+fn home_cols(w: f32) -> usize {
+    (((w - 56.0) / 196.0).floor() as usize).clamp(1, 6)
+}
+
+fn home_card_size(w: f32) -> (f32, f32) {
+    let cols = home_cols(w) as f32;
+    let cw = (w - 56.0 - (cols - 1.0) * 14.0) / cols;
+    (cw, cw * 9.0 / 16.0 + 46.0)
+}
+
+fn home_layout(view: &HomeView, w: f32) -> (Vec<(HomeHit, f32, f32, f32, f32)>, Vec<HomeSection>, f32) {
+    let mut hits = vec![
+        (HomeHit::OpenFile, w - 296.0, 30.0, 128.0, 38.0),
+        (HomeHit::AddFolder, w - 156.0, 30.0, 128.0, 38.0),
+    ];
+    if view.playing {
+        hits.push((HomeHit::Close, w - 52.0, 78.0, 36.0, 36.0));
+    }
+    let mut sections: Vec<HomeSection> = Vec::new();
+    let cols = home_cols(w);
+    let (cw, ch) = home_card_size(w);
+    let mut y = 104.0;
+    let mut cards = |hits: &mut Vec<(HomeHit, f32, f32, f32, f32)>, items: &[HomeHit], y: &mut f32| {
+        for (n, hit) in items.iter().enumerate() {
+            let col = (n % cols) as f32;
+            let row = (n / cols) as f32;
+            hits.push((*hit, 28.0 + col * (cw + 14.0), *y + row * (ch + 14.0), cw, ch));
+        }
+        let rows = (items.len() + cols - 1) / cols;
+        *y += rows as f32 * (ch + 14.0) + 10.0;
+    };
+    if !view.continue_idx.is_empty() {
+        sections.push(HomeSection { title: "Continue Watching".into(), y, action: None });
+        y += 34.0;
+        let items: Vec<HomeHit> = view.continue_idx.iter().take(cols * 2).map(|&i| HomeHit::Entry(i)).collect();
+        cards(&mut hits, &items, &mut y);
+    }
+    if !view.recent.is_empty() {
+        sections.push(HomeSection { title: "Recently Played".into(), y, action: None });
+        y += 34.0;
+        let items: Vec<HomeHit> = (0..view.recent.len().min(cols * 2)).map(HomeHit::Recent).collect();
+        cards(&mut hits, &items, &mut y);
+    }
+    if !view.fav_idx.is_empty() {
+        sections.push(HomeSection { title: "Favorites".into(), y, action: None });
+        y += 34.0;
+        let items: Vec<HomeHit> = view.fav_idx.iter().take(cols * 2).map(|&i| HomeHit::Entry(i)).collect();
+        cards(&mut hits, &items, &mut y);
+    }
+    sections.push(HomeSection { title: "Library".into(), y, action: Some((HomeHit::OpenLibrary, "Open Library")) });
+    hits.push((HomeHit::OpenLibrary, w - 168.0, y, 140.0, 28.0));
+    y += 34.0;
+    if view.folders.is_empty() {
+        y += 44.0;
+    } else {
+        for (fi, folder) in view.folders.iter().enumerate() {
+            hits.push((HomeHit::FolderToggle(fi), 28.0, y, w - 56.0, 46.0));
+            y += 52.0;
+            if view.folder_expanded.get(fi).copied().unwrap_or(false) {
+                let items: Vec<HomeHit> = view
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.path.starts_with(folder))
+                    .take(cols * 2)
+                    .map(|(i, _)| HomeHit::Entry(i))
+                    .collect();
+                if items.is_empty() {
+                    y += 30.0;
+                } else {
+                    cards(&mut hits, &items, &mut y);
+                }
+            }
+        }
+        y += 8.0;
+    }
+    if !view.playlists.is_empty() {
+        sections.push(HomeSection { title: "Playlists".into(), y, action: Some((HomeHit::OpenPlaylists, "All Playlists")) });
+        hits.push((HomeHit::OpenPlaylists, w - 168.0, y, 140.0, 28.0));
+        y += 34.0;
+        for i in 0..view.playlists.len().min(8) {
+            hits.push((HomeHit::Playlist(i), 28.0, y, w - 56.0, 44.0));
+            y += 50.0;
+        }
+    }
+    (hits, sections, y + 24.0)
+}
+
+pub fn home_scroll_max(view: &HomeView, w: f32, h: f32) -> f32 {
+    (home_layout(view, w).2 - h).max(0.0)
+}
+
+pub fn home_hit(view: &HomeView, w: f32, _h: f32, x: f32, y: f32) -> Option<HomeHit> {
+    let (hits, _, _) = home_layout(view, w);
+    for (hit, rx, ry, rw, rh) in hits.iter().rev() {
+        let sy = if *ry >= 104.0 { ry - view.scroll } else { *ry };
+        if x >= *rx && x < rx + rw && y >= sy && y < sy + rh {
+            return Some(*hit);
+        }
+    }
+    None
+}
+
+/// Library entry indices whose cards are on screen (thumbnail requests).
+pub fn home_visible_entries(view: &HomeView, w: f32, h: f32) -> Vec<usize> {
+    let (hits, _, _) = home_layout(view, w);
+    let mut out = Vec::new();
+    for (hit, _, ry, _, rh) in hits {
+        let sy = ry - view.scroll;
+        if sy + rh < 90.0 || sy > h {
+            continue;
+        }
+        match hit {
+            HomeHit::Entry(i) => out.push(i),
+            HomeHit::Recent(i) => {
+                if let Some(r) = view.recent.get(i) {
+                    if let Some(pos) = view.entries.iter().position(|e| e.path == r.path) {
+                        out.push(pos);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn home_card(g: &mut Gfx, view: &HomeView, x: f32, y: f32, w: f32, h: f32, title: &str, meta: &str, entry: Option<&LibEntry>, hover: bool, music: bool) {
+    let accent = accent();
+    g.fill_rect(x, y, w, h, white_a(if hover { 20 } else { 11 }), 12.0);
+    if hover {
+        g.stroke_rect(x, y, w, h, 12.0, Color::rgba(accent.r, accent.g, accent.b, 170), 1.2);
+    }
+    let th = h - 46.0;
+    let mut drew = false;
+    if let Some(e) = entry {
+        let key = thumb_key(e);
+        if let Some(Some((pw, ph, pixels))) = view.thumbs.get(&key) {
+            g.draw_thumb(key, pixels, *pw, *ph, x + 6.0, y + 6.0, w - 12.0, th - 6.0);
+            drew = true;
+        }
+    }
+    if !drew {
+        g.fill_rect(x + 6.0, y + 6.0, w - 12.0, th - 6.0, white_a(9), 8.0);
+        draw_nav_icon(g, if music { NavItem::Music } else { NavItem::Library }, x + w / 2.0, y + th / 2.0, PANEL_DIM);
+    }
+    if let Some(e) = entry {
+        if e.in_progress() {
+            if let Some(d) = e.duration_ms {
+                if d > 0 {
+                    let frac = (e.resume_secs * 1000.0 / d as f64).clamp(0.0, 1.0) as f32;
+                    g.fill_rect(x + 6.0, y + th - 4.0, w - 12.0, 4.0, white_a(40), 2.0);
+                    g.fill_rect(x + 6.0, y + th - 4.0, (w - 12.0) * frac, 4.0, accent, 2.0);
+                }
+            }
+        }
+    }
+    let t = g.elide(title, 13.0, W_SEMI, w - 16.0);
+    g.text(x + 10.0, y + th + 14.0, &t, 13.0, W_SEMI, PANEL_TEXT, Align::Left);
+    let m = g.elide(meta, 11.0, W_REG, w - 16.0);
+    g.text(x + 10.0, y + th + 32.0, &m, 11.0, W_REG, PANEL_DIM, Align::Left);
+}
+
+pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
+    let accent = accent();
+    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
+    draw_logo(g, 56.0, 49.0, 52.0);
+    g.text(92.0, 42.0, "RustMPC", 24.0, W_SEMI, PANEL_TEXT, Align::Left);
+    g.text(
+        92.0,
+        66.0,
+        &format!("{} in library  \u{b7}  {} playlists", view.entries.len(), view.playlists.len()),
+        12.5,
+        W_REG,
+        PANEL_DIM,
+        Align::Left,
+    );
+    let (hits, sections, _) = home_layout(view, w);
+    let rect_of = |hit: HomeHit| hits.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
+    for (hit, label, primary) in [(HomeHit::OpenFile, "Open file", true), (HomeHit::AddFolder, "Add folder", false)] {
+        if let Some(r) = rect_of(hit) {
+            let hover = view.hover == Some(hit);
+            if primary {
+                g.fill_rect(r.0, r.1, r.2, r.3, Color::rgba(accent.r, accent.g, accent.b, if hover { 235 } else { 205 }), 10.0);
+                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.5, W_SEMI, Color::WHITE, Align::Center);
+            } else {
+                g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 24 } else { 14 }), 10.0);
+                g.stroke_rect(r.0, r.1, r.2, r.3, 10.0, white_a(28), 1.0);
+                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.5, W_REG, PANEL_TEXT, Align::Center);
+            }
+        }
+    }
+    if let Some(r) = rect_of(HomeHit::Close) {
+        if view.hover == Some(HomeHit::Close) {
+            g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
+        }
+        let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
+        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+    }
+    g.push_clip(0.0, 92.0, w, h - 92.0);
+    for s in &sections {
+        let y = s.y - view.scroll;
+        if y < 70.0 || y > h {
+            continue;
+        }
+        g.text(28.0, y + 14.0, &s.title, 17.0, W_SEMI, PANEL_TEXT, Align::Left);
+        if let Some((hit, label)) = s.action {
+            let hover = view.hover == Some(hit);
+            g.text(w - 28.0, y + 14.0, label, 12.5, W_REG, if hover { Color::WHITE } else { accent }, Align::Right);
+        }
+    }
+    // Section action hit areas are drawn as text; register via hits check in draw loop below.
+    for (hit, x, y0, rw, rh) in &hits {
+        if *y0 < 104.0 {
+            continue;
+        }
+        let y = *y0 - view.scroll;
+        if y + rh < 92.0 || y > h {
+            continue;
+        }
+        let hover = view.hover == Some(*hit);
+        match *hit {
+            HomeHit::Entry(i) => {
+                if let Some(e) = view.entries.get(i) {
+                    let meta = if e.in_progress() {
+                        format!("Resume at {}", fmt_time(e.resume_secs))
+                    } else if let Some(d) = e.duration_ms {
+                        fmt_time(d as f64 / 1000.0)
+                    } else {
+                        e.folder_name()
+                    };
+                    let music = matches!(ext_of(&e.path).as_str(), "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus");
+                    home_card(g, view, *x, y, *rw, *rh, &e.title(), &meta, Some(e), hover, music);
+                }
+            }
+            HomeHit::Recent(i) => {
+                if let Some(r) = view.recent.get(i) {
+                    let entry = view.entries.iter().find(|e| e.path == r.path);
+                    let title = r.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let music = matches!(ext_of(&r.path).as_str(), "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus");
+                    home_card(g, view, *x, y, *rw, *rh, &title, if music { "Music" } else { "Video" }, entry, hover, music);
+                }
+            }
+            HomeHit::FolderToggle(fi) => {
+                if let Some(folder) = view.folders.get(fi) {
+                    g.fill_rect(*x, y, *rw, *rh, white_a(if hover { 18 } else { 10 }), 11.0);
+                    let expanded = view.folder_expanded.get(fi).copied().unwrap_or(false);
+                    let (cx, cy) = (x + 22.0, y + rh / 2.0);
+                    if expanded {
+                        g.polyline(&[(cx - 5.0, cy - 2.5), (cx, cy + 3.0), (cx + 5.0, cy - 2.5)], PANEL_DIM, 1.7);
+                    } else {
+                        g.polyline(&[(cx - 2.5, cy - 5.0), (cx + 3.0, cy), (cx - 2.5, cy + 5.0)], PANEL_DIM, 1.7);
+                    }
+                    draw_nav_icon(g, NavItem::OpenFolder, x + 48.0, cy, accent);
+                    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
+                    let count = view.entries.iter().filter(|e| e.path.starts_with(folder)).count();
+                    let t = g.elide(&name, 14.0, W_SEMI, rw - 220.0);
+                    g.text(x + 68.0, y + 18.0, &t, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
+                    g.text(x + 68.0, y + 36.0, &format!("{} items", count), 11.5, W_REG, PANEL_DIM, Align::Left);
+                    let p = g.elide(&folder.display().to_string(), 11.5, W_REG, 260.0);
+                    g.text(x + rw - 14.0, cy, &p, 11.5, W_REG, PANEL_DIM, Align::Right);
+                }
+            }
+            HomeHit::Playlist(i) => {
+                if let Some(p) = view.playlists.get(i) {
+                    g.fill_rect(*x, y, *rw, *rh, white_a(if hover { 18 } else { 10 }), 11.0);
+                    draw_nav_icon(g, NavItem::Playlists, x + 26.0, y + rh / 2.0, accent);
+                    let t = g.elide(&p.name, 14.0, W_SEMI, rw - 160.0);
+                    g.text(x + 48.0, y + rh / 2.0, &t, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
+                    g.text(x + rw - 14.0, y + rh / 2.0, &format!("{} items", p.items.len()), 11.5, W_REG, PANEL_DIM, Align::Right);
+                }
+            }
+            _ => {}
+        }
+    }
+    if view.folders.is_empty() {
+        let lib_y = sections.iter().find(|s| s.title == "Library").map(|s| s.y - view.scroll + 40.0).unwrap_or(0.0);
+        if lib_y > 92.0 && lib_y < h {
+            g.text(28.0, lib_y, "No library folders yet \u{2014} use Add folder to scan your videos and music.", 13.0, W_REG, PANEL_DIM, Align::Left);
         }
     }
     g.pop_clip();
