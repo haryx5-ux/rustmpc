@@ -264,6 +264,7 @@ impl Library {
             .filter(|(_, e)| match tab {
                 1 => e.favorite,
                 2 => e.in_progress(),
+                3 => e.audio(),
                 _ => true,
             })
             .filter(|(_, e)| {
@@ -360,6 +361,19 @@ pub fn thumb_key(e: &Entry) -> u64 {
 
 pub fn thumb_cache_path(key: u64) -> PathBuf {
     config_dir().join("thumbs").join(format!("{key:016x}.bin"))
+}
+
+/// Cache key for the large album-art cover used by the music screen.
+/// Kept in its own key space so it never collides with card thumbnails.
+pub fn cover_key(path: &Path, mtime: i64, size: u64) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    "rustmpc-cover".hash(&mut h);
+    key_of(path).hash(&mut h);
+    mtime.hash(&mut h);
+    size.hash(&mut h);
+    h.finish()
 }
 
 pub fn fmt_size(bytes: u64) -> String {

@@ -143,6 +143,8 @@ pub struct Chapter {
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
     pub title: String,
+    pub artist: String,
+    pub album: String,
     pub duration: f64,
     pub width: i64,
     pub height: i64,
@@ -381,6 +383,8 @@ impl Player {
     pub fn media_info(&self) -> MediaInfo {
         let mut info = MediaInfo {
             title: self.prop("media-title"),
+            artist: self.prop("metadata/by-key/artist"),
+            album: self.prop("metadata/by-key/album"),
             duration: self.duration(),
             width: self.prop_i64("width"),
             height: self.prop_i64("height"),

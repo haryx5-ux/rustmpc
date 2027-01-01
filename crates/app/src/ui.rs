@@ -118,6 +118,7 @@ pub enum HomeHit {
     OpenFavorites,
     OpenPlaylists,
     Settings,
+    Music,
     Soon(u8),
     Entry(usize),
     Recent(usize),
@@ -217,6 +218,7 @@ pub struct NavView {
     pub fav_count: usize,
     pub cont_count: usize,
     pub playlist_count: usize,
+    pub music_count: usize,
 }
 
 /// Interactive elements of the overlay.
@@ -2496,7 +2498,6 @@ pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
         let label = NAV_ITEMS.iter().find(|(i, _)| *i == item).map(|(_, l)| *l).unwrap_or("");
         let active = nav.active == item;
         let hover = nav.hover == Some(item);
-        let soon = item == NavItem::Music;
         if active {
             g.fill_rect(x, y, rw, rh, Color::rgba(accent.r, accent.g, accent.b, 52), 10.0);
             g.stroke_rect(x + 0.5, y + 0.5, rw - 1.0, rh - 1.0, 9.5, Color::rgba(accent.r, accent.g, accent.b, 120), 1.0);
@@ -2504,9 +2505,7 @@ pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
         } else if hover {
             g.fill_rect(x, y, rw, rh, white_a(12), 10.0);
         }
-        let col = if soon {
-            PANEL_DIM
-        } else if active {
+        let col = if active {
             Color::WHITE
         } else {
             PANEL_TEXT
@@ -2518,13 +2517,10 @@ pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
             NavItem::Favorites => Some(nav.fav_count),
             NavItem::Continue => Some(nav.cont_count),
             NavItem::Playlists => Some(nav.playlist_count),
+            NavItem::Music => Some(nav.music_count),
             _ => None,
         };
-        if soon {
-            let tw = g.text_w("Soon", 10.5, W_SEMI) + 14.0;
-            g.fill_rect(x + rw - tw - 10.0, y + rh / 2.0 - 9.0, tw, 18.0, white_a(16), 9.0);
-            g.text(x + rw - tw / 2.0 - 10.0, y + rh / 2.0, "Soon", 10.5, W_SEMI, PANEL_DIM, Align::Center);
-        } else if let Some(n) = count {
+        if let Some(n) = count {
             if n > 0 {
                 let tw = g.text_w(&n.to_string(), 11.5, W_SEMI) + 16.0;
                 g.fill_rect(x + rw - tw - 10.0, y + rh / 2.0 - 10.0, tw, 20.0, white_a(16), 10.0);
@@ -2912,7 +2908,7 @@ fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, 
     let tw = (aw - 36.0) / 2.0;
     hits.push((HomeHit::Settings, x + 12.0, y + 52.0, tw, 64.0));
     hits.push((HomeHit::OpenFavorites, x + 24.0 + tw, y + 52.0, tw, 64.0));
-    hits.push((HomeHit::Soon(1), x + 12.0, y + 128.0, tw, 64.0));
+    hits.push((HomeHit::Music, x + 12.0, y + 128.0, tw, 64.0));
     hits.push((HomeHit::Soon(2), x + 24.0 + tw, y + 128.0, tw, 64.0));
     hits
 }
@@ -3259,7 +3255,7 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     for (hit, label, sub, soon) in [
         (HomeHit::Settings, "Settings", "Player options", false),
         (HomeHit::OpenFavorites, "Favorites", "Starred items", false),
-        (HomeHit::Soon(1), "Music", "Music library", true),
+        (HomeHit::Music, "Music", "Music library", false),
         (HomeHit::Soon(2), "Mini Player", "Compact mode", true),
     ] {
         if let Some(r) = rect_of(hit) {
@@ -3268,7 +3264,7 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
             let icon = match hit {
                 HomeHit::Settings => NavItem::Settings,
                 HomeHit::OpenFavorites => NavItem::Favorites,
-                HomeHit::Soon(1) => NavItem::Music,
+                HomeHit::Music => NavItem::Music,
                 _ => NavItem::Library,
             };
             draw_nav_icon(g, icon, r.0 + 24.0, r.1 + 24.0, HOME_ICON);
@@ -3302,6 +3298,64 @@ pub fn draw_idle(g: &mut Gfx, w: f32, h: f32) {
         g.fill_circle(w / 2.0, cy, r, Color::rgba(accent.r, accent.g, accent.b, a));
     }
     draw_logo(g, w / 2.0, cy, 168.0);
+}
+
+// ── Music now-playing screen ─────────────────────────────────────────────────
+
+/// Data for the full-window music screen shown while an audio file plays.
+pub struct MusicView<'a> {
+    pub title: &'a str,
+    pub sub: &'a str,
+    pub meta: &'a str,
+    /// Cover art: cache key, width, height, premultiplied BGRA pixels.
+    pub cover: Option<(u64, u32, u32, &'a [u8])>,
+}
+
+/// Album-art now-playing screen for audio-only playback (drawn on the main
+/// window while the video window is hidden). Static per track: no timers,
+/// no animation, so idle CPU stays at zero.
+pub fn draw_music(g: &mut Gfx, w: f32, h: f32, mv: &MusicView) {
+    let accent = accent();
+    g.fill_rect(0.0, 0.0, w, h, Color::rgb(9, 11, 17), 0.0);
+    home_glow(g, w * 0.50, h * 0.40, w * 0.44, Color::rgb(54, 104, 255), 5.5);
+    home_glow(g, w * 0.10, h * 0.94, w * 0.30, Color::rgb(150, 76, 226), 4.0);
+    home_glow(g, w * 0.92, h * 0.10, w * 0.26, Color::rgb(46, 150, 226), 3.5);
+
+    // Leave room for the bottom control strip.
+    let area_h = (h - BOTTOM_H - 8.0).max(200.0);
+    let art = ((area_h * 0.52).min(w * 0.30)).clamp(150.0, 340.0);
+    let text_h = 136.0;
+    let top = ((area_h - (art + text_h)) / 2.0).max(24.0);
+    let cx = w / 2.0;
+    let ax = cx - art / 2.0;
+
+    // Cover card: soft shadow, glass edge, art or logo placeholder.
+    shadow(g, ax - 4.0, top + 8.0, art + 8.0, art, 18.0, 0.55);
+    g.fill_rect(ax - 1.0, top - 1.0, art + 2.0, art + 2.0, Color::rgba(255, 255, 255, 24), 17.0);
+    if let Some((key, pw, ph, pixels)) = mv.cover {
+        g.push_clip(ax, top, art, art);
+        g.draw_thumb(key, pixels, pw, ph, ax, top, art, art);
+        g.pop_clip();
+    } else {
+        g.fill_grad(ax, top, art, art, 16.0, Color::rgba(34, 40, 74, 240), Color::rgba(16, 18, 36, 245), true);
+        g.stroke_rect(ax + 0.5, top + 0.5, art - 1.0, art - 1.0, 15.5, Color::rgba(accent.r, accent.g, accent.b, 96), 1.2);
+        draw_logo(g, cx, top + art / 2.0, art * 0.58);
+    }
+    g.stroke_rect(ax - 0.5, top - 0.5, art + 1.0, art + 1.0, 17.0, Color::rgba(180, 192, 255, 48), 1.0);
+
+    // Track text block: title, artist / album, technical line.
+    let tw = (w - 120.0).max(200.0);
+    let ty = top + art + 36.0;
+    let title = g.elide(mv.title, 24.0, W_SEMI, tw);
+    g.text(cx, ty, &title, 24.0, W_SEMI, Color::WHITE, Align::Center);
+    if !mv.sub.is_empty() {
+        let sub = g.elide(mv.sub, 14.5, W_REG, tw);
+        g.text(cx, ty + 30.0, &sub, 14.5, W_REG, Color::rgb(166, 172, 190), Align::Center);
+    }
+    if !mv.meta.is_empty() {
+        let meta = g.elide(mv.meta, 12.5, W_REG, tw);
+        g.text(cx, ty + 56.0, &meta, 12.5, W_REG, Color::rgb(120, 126, 146), Align::Center);
+    }
 }
 
 // ── Library (Stage 3) ─────────────────────────────────────────────────────────
@@ -3372,7 +3426,7 @@ fn lib_header_rects(lib: &LibView, w: f32, h: f32) -> Vec<(LibHit, f32, f32, f32
     // Row 2: tabs left, actions right.
     let y2 = iy + 46.0;
     let mut x = ix;
-    for (tab, tw) in [(0u8, 72.0f32), (1, 112.0), (2, 112.0)] {
+    for (tab, tw) in [(0u8, 72.0f32), (1, 112.0), (2, 112.0), (3, 112.0)] {
         rects.push((LibHit::Tab(tab), x, y2, tw, 34.0));
         x += tw + 6.0;
     }
@@ -3632,6 +3686,7 @@ pub fn draw_library(g: &mut Gfx, w: f32, h: f32, lib: &LibView) {
     g.text(ix, iy + 18.0, "Library", 21.0, W_SEMI, Color::rgb(242, 242, 244), Align::Left);
     let favs = lib.entries.iter().filter(|e| e.favorite).count();
     let cont = lib.entries.iter().filter(|e| e.in_progress()).count();
+    let songs = lib.entries.iter().filter(|e| e.audio()).count();
     let mut count = if lib.view.len() == lib.entries.len() {
         format!("{} items", lib.entries.len())
     } else {
@@ -3668,7 +3723,12 @@ pub fn draw_library(g: &mut Gfx, w: f32, h: f32, lib: &LibView) {
     }
 
     // Tabs + actions.
-    for (tab, label) in [(0u8, format!("All {}", lib.entries.len())), (1, format!("Favorites {favs}")), (2, format!("Continue {cont}"))] {
+    for (tab, label) in [
+        (0u8, format!("All {}", lib.entries.len())),
+        (1, format!("Favorites {favs}")),
+        (2, format!("Continue {cont}")),
+        (3, format!("Music {songs}")),
+    ] {
         if let Some(r) = rect_of(LibHit::Tab(tab)) {
             lib_button(g, r, &label, lib.tab == tab, lib.hover == Some(LibHit::Tab(tab)), accent);
         }
@@ -3723,6 +3783,8 @@ pub fn draw_library(g: &mut Gfx, w: f32, h: f32, lib: &LibView) {
                 "No favorites yet \u{2014} tap the star on any item".to_string()
             } else if lib.tab == 2 {
                 "Nothing in progress \u{2014} resume points appear here".to_string()
+            } else if lib.tab == 3 {
+                "No music yet \u{2014} add a folder that contains songs".to_string()
             } else if lib.scanning {
                 "Scanning\u{2026}".to_string()
             } else {

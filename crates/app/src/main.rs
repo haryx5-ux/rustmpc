@@ -155,7 +155,7 @@ pub struct App {
     lib_scroll: f32,
     lib_scanning: bool,
     lib_scan_rx: Option<Receiver<ScanResult>>,
-    lib_thumb_tx: Option<Sender<(u64, PathBuf)>>,
+    lib_thumb_tx: Option<Sender<(u64, PathBuf, u32, u32)>>,
     lib_thumb_rx: Option<Receiver<(u64, Option<(u32, u32, Arc<Vec<u8>>)>)>>,
     lib_thumbs: ui::ThumbMap,
     lib_thumb_pending: HashSet<u64>,
@@ -192,7 +192,7 @@ impl App {
     }
 
     fn is_music(&self) -> bool {
-        !self.idle && self.info.video_codec.is_empty() && !self.info.audio_codec.is_empty()
+        !self.idle && self.current_path.as_deref().map(library::is_audio).unwrap_or(false)
     }
 
     fn toast(&mut self, text: String) {
@@ -299,7 +299,7 @@ impl App {
                 }
             } else {
                 self.w_log = cw as f32 / scale;
-                if self.idle {
+                if self.idle || self.is_music() {
                     InvalidateRect(self.main_wnd, std::ptr::null(), 0);
                 }
                 if self.controls_visible {
@@ -400,7 +400,11 @@ impl App {
         self.info = MediaInfo::default();
         self.layout = None;
         self.pending_subtitle = item.subtitle.clone().filter(|s| s.exists());
-        unsafe { ShowWindow(self.video_wnd, SW_SHOW) };
+        // Audio-only files use the music screen on the main window; skip the
+        // video output entirely (no blank video window, no cover-art decode).
+        let audio_only = library::is_audio(&item.path);
+        self.player_mut().set_prop("vid", if audio_only { "no" } else { "auto" });
+        unsafe { ShowWindow(self.video_wnd, if audio_only { SW_HIDE } else { SW_SHOW }) };
         self.player_mut().load_file(&item.path.to_string_lossy());
         if let Some(e) = self.library.entry_mut(&item.path) {
             e.last_played = library::now_secs();
@@ -1054,18 +1058,14 @@ impl App {
     }
 
     fn nav_activate(&mut self, item: NavItem) {
-        if item != NavItem::Music {
-            self.nav_active = item;
-        }
+        self.nav_active = item;
         match item {
             NavItem::Home => self.open_home(),
             NavItem::Library => self.open_library_tab(0),
             NavItem::Favorites => self.open_library_tab(1),
             NavItem::Continue => self.open_library_tab(2),
             NavItem::Playlists => self.open_playlists(),
-            NavItem::Music => {
-                self.toast("Music arrives after the UI revamp".into());
-            }
+            NavItem::Music => self.open_library_tab(3),
             NavItem::OpenFile => {
                 self.close_popup();
                 self.handle_action(Action::OpenFile);
@@ -1256,6 +1256,7 @@ impl App {
             }
             HomeHit::Settings => self.popup = Some(Popup::Panel(Panel::Settings)),
             HomeHit::OpenFavorites => self.open_library_tab(1),
+            HomeHit::Music => self.nav_activate(NavItem::Music),
             HomeHit::Soon(_) => self.toast("Coming soon".into()),
             HomeHit::OpenLibrary => self.open_library_tab(0),
             HomeHit::OpenPlaylists => self.open_playlists(),
@@ -1299,12 +1300,12 @@ impl App {
         if self.lib_thumb_tx.is_some() {
             return;
         }
-        let (req_tx, req_rx) = channel::<(u64, PathBuf)>();
+        let (req_tx, req_rx) = channel::<(u64, PathBuf, u32, u32)>();
         let (res_tx, res_rx) = channel();
         self.lib_thumb_tx = Some(req_tx);
         self.lib_thumb_rx = Some(res_rx);
         std::thread::spawn(move || {
-            while let Ok((key, path)) = req_rx.recv() {
+            while let Ok((key, path, tw, th)) = req_rx.recv() {
                 let cache = library::thumb_cache_path(key);
                 let mut image: Option<(u32, u32, Arc<Vec<u8>>)> = None;
                 if let Ok(bytes) = std::fs::read(&cache) {
@@ -1317,7 +1318,7 @@ impl App {
                     }
                 }
                 if image.is_none() {
-                    if let Some((pw, ph, pixels)) = shell_thumbnail(&path.to_string_lossy(), 320, 180) {
+                    if let Some((pw, ph, pixels)) = shell_thumbnail(&path.to_string_lossy(), tw as i32, th as i32) {
                         if let Some(dir) = cache.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
@@ -1366,8 +1367,40 @@ impl App {
         if let Some(tx) = &self.lib_thumb_tx {
             for (key, path) in keys {
                 self.lib_thumb_pending.insert(key);
-                let _ = tx.send((key, path));
+                let _ = tx.send((key, path, 320, 180));
             }
+        }
+    }
+
+    /// Stable cache key for the large cover art of a music file.
+    fn music_cover_key(&self, path: &std::path::Path) -> Option<u64> {
+        let md = std::fs::metadata(path).ok()?;
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Some(library::cover_key(path, mtime, md.len()))
+    }
+
+    /// Ask the thumbnail worker for the current track's cover art (once).
+    fn music_request_cover(&mut self) {
+        if self.idle {
+            return;
+        }
+        let Some(path) = self.current_path.clone() else { return };
+        if !library::is_audio(&path) {
+            return;
+        }
+        let Some(key) = self.music_cover_key(&path) else { return };
+        if self.lib_thumbs.contains_key(&key) || self.lib_thumb_pending.contains(&key) {
+            return;
+        }
+        self.lib_ensure_thumb_worker();
+        if let Some(tx) = &self.lib_thumb_tx {
+            self.lib_thumb_pending.insert(key);
+            let _ = tx.send((key, path, 360, 360));
         }
     }
 
@@ -1404,7 +1437,7 @@ impl App {
                 got_thumb = true;
             }
         }
-        if got_thumb && matches!(self.popup, Some(Popup::Library) | Some(Popup::Home)) {
+        if got_thumb && (matches!(self.popup, Some(Popup::Library) | Some(Popup::Home)) || self.is_music()) {
             self.needs_repaint = true;
         }
     }
@@ -1430,6 +1463,7 @@ impl App {
         self.playlist_name = match self.lib_tab {
             1 => "Favorites".into(),
             2 => "Continue".into(),
+            3 => "Music".into(),
             _ => "Library".into(),
         };
         self.playlist_path = None;
@@ -2914,6 +2948,10 @@ impl App {
 
     /// Paint dirty strips / popup and sync their visibility.
     fn flush(&mut self) {
+        // The idle splash and the music screen live on the main window.
+        if self.needs_repaint && (self.idle || self.is_music()) {
+            unsafe { InvalidateRect(self.main_wnd, std::ptr::null(), 0) };
+        }
         // Both right docks (Playlists manager and the current playlist)
         // cut the video area; the playlist dock is wider.
         // Right panels are floating overlays now; video is never cut.
@@ -3117,6 +3155,7 @@ impl App {
                         fav_count: self.library.entries.iter().filter(|e| e.favorite).count(),
                         cont_count: self.library.entries.iter().filter(|e| e.in_progress()).count(),
                         playlist_count: self.pls_entries.len(),
+                        music_count: self.library.entries.iter().filter(|e| e.audio()).count(),
                     })
                 } else {
                     None
@@ -3446,6 +3485,14 @@ impl App {
             }
             "library-continue" => {
                 self.lib_tab = 2;
+                if self.popup != Some(Popup::Library) {
+                    self.toggle_library();
+                }
+                self.lib_refresh_view();
+            }
+            "music" => {
+                self.lib_tab = 3;
+                self.nav_active = NavItem::Music;
                 if self.popup != Some(Popup::Library) {
                     self.toggle_library();
                 }
@@ -3985,11 +4032,81 @@ impl App {
         }
     }
 
+    /// Title, subtitle and technical line for the music now-playing screen.
+    fn music_texts(&self, path: &std::path::Path) -> (String, String, String) {
+        let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = if !self.info.title.is_empty() && self.info.title != fname {
+            self.info.title.clone()
+        } else {
+            stem
+        };
+        let folder = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut sub: Vec<String> = Vec::new();
+        if !self.info.artist.is_empty() {
+            sub.push(self.info.artist.clone());
+        }
+        if !self.info.album.is_empty() {
+            sub.push(self.info.album.clone());
+        }
+        if sub.is_empty() && !folder.is_empty() {
+            sub.push(folder);
+        }
+        let mut meta: Vec<String> = Vec::new();
+        let ext = library::ext_of(path).to_ascii_uppercase();
+        if !ext.is_empty() {
+            meta.push(ext);
+        }
+        let mut kbps = self.info.audio_bitrate / 1000;
+        if kbps <= 0 {
+            // mpv reports no bitrate until it has decoded a while; estimate
+            // from the file size and duration so the screen is complete.
+            let dur = if self.info.duration > 0.0 { self.info.duration } else { self.player().duration() };
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if dur > 0.0 && size > 0 {
+                kbps = ((size as f64 * 8.0) / dur / 1000.0).round() as i64;
+            }
+        }
+        if kbps > 0 {
+            meta.push(format!("{kbps} kbps"));
+        }
+        if self.info.audio_channels > 0 {
+            meta.push(format!("{} ch", self.info.audio_channels));
+        }
+        let dur = if self.info.duration > 0.0 { self.info.duration } else { self.player().duration() };
+        if dur > 0.0 {
+            meta.push(ui::fmt_time(dur));
+        }
+        (title, sub.join("  \u{b7}  "), meta.join("  \u{b7}  "))
+    }
+
+    /// Album-art now-playing screen for audio-only playback.
+    fn paint_music(&self) {
+        let Some(overlay) = self.overlay.as_ref() else { return };
+        let Some(path) = self.current_path.clone() else { return };
+        let scale = overlay.scale;
+        let (title, sub, meta) = self.music_texts(&path);
+        let ckey = self.music_cover_key(&path);
+        let cover = ckey
+            .and_then(|k| self.lib_thumbs.get(&k).map(|o| (k, o)))
+            .and_then(|(k, o)| o.as_ref().map(|(pw, ph, px)| (k, *pw, *ph, px.as_slice())));
+        let mv = ui::MusicView { title: &title, sub: &sub, meta: &meta, cover };
+        unsafe {
+            let mut rc = Rect::default();
+            GetClientRect(self.main_wnd, &mut rc);
+            let (cw, ch) = (rc.w().max(1), rc.h().max(1));
+            let hdc = GetDC(self.main_wnd);
+            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_music(g, w, h, &mv));
+            ReleaseDC(self.main_wnd, hdc);
+        }
+    }
+
     // ── 100 ms timer ──────────────────────────────────────────────────────
 
     fn tick(&mut self) {
         self.tick_count += 1;
         self.lib_poll();
+        self.music_request_cover();
         if self.tick_count % 50 == 0 && !self.idle && !self.player().paused() {
             self.save_resume();
         }
@@ -4254,6 +4371,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_PAINT => {
             if app.idle {
                 app.paint_idle();
+                ValidateRect(hwnd, std::ptr::null());
+                0
+            } else if app.is_music() {
+                app.paint_music();
                 ValidateRect(hwnd, std::ptr::null());
                 0
             } else {
