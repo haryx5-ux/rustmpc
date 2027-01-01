@@ -123,6 +123,25 @@ impl Settings {
             self.subs_langs,
             if self.subs_auto { "yes" } else { "no" },
         );
+        // Preserve lines this build does not manage (e.g. a key added
+        // by hand or by another version) instead of wiping them.
+        let managed = [
+            "volume", "muted", "speed", "hwdec", "subtitles_on", "sub_lang",
+            "window_x", "window_y", "window_w", "window_h", "maximized",
+            "libmpv_path", "last_folder", "scroll_seek_secs", "library_grid",
+            "library_sort", "subdl_api_key", "subs_langs", "subs_auto",
+        ];
+        let mut text = text;
+        if let Ok(old) = std::fs::read_to_string(settings_path()) {
+            for line in old.lines() {
+                if let Some((k, _)) = line.split_once('=') {
+                    if !managed.contains(&k.trim()) && !line.trim().is_empty() {
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
+            }
+        }
         let _ = std::fs::write(settings_path(), text);
     }
 }

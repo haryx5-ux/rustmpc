@@ -186,7 +186,7 @@ pub struct App {
     home_folder_expanded: Vec<bool>,
     home_continue: Vec<usize>,
     home_favs: Vec<usize>,
-    // Subtitle download (local-only feature).
+    // Subtitle download.
     sub_rx: Option<Receiver<SubEvent>>,
     sub_status: String,
     sub_candidates: Vec<subs::Candidate>,
@@ -287,8 +287,10 @@ impl App {
                         s.push_str(&format!(" ({})", outcome.notes.join("; ")));
                     }
                     s
-                } else {
+                } else if outcome.notes.is_empty() {
                     format!("{} found \u{2014} click to download", self.sub_candidates.len())
+                } else {
+                    format!("{} found ({})", self.sub_candidates.len(), outcome.notes.join("; "))
                 };
                 self.needs_repaint = true;
                 if self.sub_auto_pick && !self.sub_candidates.is_empty() {
@@ -3004,7 +3006,9 @@ impl App {
             return;
         }
         self.handle_action(action.clone());
-        let keep_open = self.popup == Some(Popup::Library)
+        let keep_open = self.popup == Some(Popup::SubDownload)
+            || matches!(&action, Action::DownloadSubs | Action::PickSub(_))
+            || self.popup == Some(Popup::Library)
             || matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps))
             || (matches!(self.popup, Some(Popup::Panel(_)) | Some(Popup::Menu) | Some(Popup::SubMenu(_)))
                 && matches!(
@@ -3288,6 +3292,8 @@ impl App {
                 sub_delay,
                 sub_status: &self.sub_status,
                 sub_rows: &self.sub_rows,
+                sub_key_set: !self.settings.subdl_api_key.trim().is_empty(),
+                sub_langs_label: &self.settings.subs_langs,
                 popup: self.popup,
                 scroll: self.scroll,
                 hover: self.hover,

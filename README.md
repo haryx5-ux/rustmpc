@@ -41,6 +41,9 @@ RustMPC rebuilds that formula in Rust:
   current view, so Next/Prev walk it in order
 - MPC-style right-click menu with submenus (Play, Playlist, Audio, Subtitles,
   Chapters, Speed, View)
+- **Subtitle download** (D key or Subtitles menu): searches SubDL and
+  SubtitleCat, ranks by language and release-name match, saves the file
+  beside your video and selects it. See below for the SubDL API key
 - Subtitle/audio track + delay, chapters, aspect ratio, rotate, mirror,
   always-on-top, screenshot, frame step, playback speed
 - Scroll on the seek bar seeks (step configurable, default 10 s);
@@ -50,6 +53,27 @@ RustMPC rebuilds that formula in Rust:
 - Follows the rustyfiles appearance file (`look.json` accent) when installed
   as a rustyfiles add-on; otherwise uses the Windows accent colour
 - Settings in `%APPDATA%\RustMPC\settings.txt`
+
+## Subtitle download
+
+Press **D** (or Subtitles > Download subtitles) while a video plays.
+RustMPC searches two providers and shows ranked candidates; click one to
+download it beside the video as `<name>.<lang>.srt` and select it.
+
+- **SubtitleCat** works out of the box, no account needed.
+- **SubDL** uses its official API and needs **your own free API key**
+  (no key is bundled with RustMPC, and nobody else's quota is used):
+  1. Create a free account at <https://subdl.com> and copy your API key
+     from your account panel.
+  2. Close RustMPC, open `%APPDATA%\RustMPC\settings.txt`, and set:
+
+     ```ini
+     subdl_api_key=YOUR_KEY_HERE
+     subs_langs=en,id
+     ```
+
+  `subs_langs` is your language priority order (comma-separated ISO
+  codes). The Settings panel shows whether a key is set.
 
 ## Download
 
@@ -75,13 +99,16 @@ SHA-256, and packages the zip.
 
 ## Roadmap
 
-- Single-instance, file associations, mini-player
+- Auto-download subtitles on play (opt-in)
 - YouTube/online links and picture viewer (later phases)
 
 ## Privacy
 
-RustMPC makes no network requests, has no telemetry, no accounts, no
-self-update. Everything stays on your machine. Removing it: delete the
+RustMPC has no telemetry, no accounts, no self-update. The only network
+requests it ever makes are subtitle searches/downloads you explicitly
+start (D key), sent to SubDL (with your own API key) and SubtitleCat;
+they contain the video's file name / title and year, nothing else.
+Everything else stays on your machine. Removing it: delete the
 folder; run `rustmpc.exe --uninstall` first to remove the "Open with"
 registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete
 them.

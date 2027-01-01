@@ -1,4 +1,4 @@
-//! Subtitle download connectors (LOCAL-ONLY branch: never pushed).
+//! Subtitle download connectors.
 //!
 //! Providers: SubDL (official API, user's own key) primary,
 //! SubtitleCat (HTML scrape, no key) fallback. English first, then

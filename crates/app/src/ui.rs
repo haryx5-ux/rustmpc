@@ -107,7 +107,7 @@ pub enum Popup {
     Playlists,
     /// Home landing (full overlay; startup screen).
     Home,
-    /// Subtitle download candidates (local-only feature).
+    /// Subtitle download candidates.
     SubDownload,
 }
 
@@ -287,6 +287,8 @@ pub struct Snapshot<'a> {
     pub sub_delay: f64,
     pub sub_status: &'a str,
     pub sub_rows: &'a [(String, String)],
+    pub sub_key_set: bool,
+    pub sub_langs_label: &'a str,
     pub popup: Option<Popup>,
     pub scroll: f32,
     pub hover: Option<Control>,
@@ -1744,6 +1746,15 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows.push(item("Rotate 90\u{b0}", "R", snap.rotation != 0, Action::Rotate));
             rows.push(item("Take screenshot", "S", false, Action::Screenshot));
             rows.push(RowKind::Sep);
+            rows.push(RowKind::Label("Subtitles".into()));
+            rows.push(item("Download subtitles\u{2026}", "D", false, Action::DownloadSubs));
+            rows.push(RowKind::Info(if snap.sub_key_set {
+                "SubDL API key: set".into()
+            } else {
+                "SubDL API key: not set (settings.txt: subdl_api_key=)".into()
+            }));
+            rows.push(RowKind::Info(format!("Languages: {}", snap.sub_langs_label)));
+            rows.push(RowKind::Sep);
             rows.push(RowKind::Label("Media".into()));
             rows.push(RowKind::Info(format!(
                 "Decoder: {}",
@@ -1919,6 +1930,9 @@ pub fn pl_dock_hit(view: &PlDockView, w: f32, h: f32, x: f32, y: f32) -> Option<
         {
             return Some(hit);
         }
+    }
+    if y < PLD_LIST_TOP {
+        return None;
     }
     for (hit, rx, ry, rw, rh) in pl_dock_row_rects(view, w) {
         let sy = ry - view.scroll;
@@ -2626,9 +2640,10 @@ pub fn pls_hit(view: &PlsView, w: f32, _h: f32, x: f32, y: f32) -> Option<PlsHit
     None
 }
 
-pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
-    // Glossy glass shell (home landing theme).
-    home_glass(g, 0.0, 0.0, w, h, 18.0, false);
+fn draw_pls_header(g: &mut Gfx, w: f32, view: &PlsView, rows: &[(PlsHit, f32, f32, f32, f32)]) {
+    // Opaque backdrop so scrolled rows never cover the close button;
+    // this header is drawn again after the item list.
+    g.fill_grad(0.0, 0.0, w, PLS_LIST_TOP - 4.0, 18.0, Color::rgba(18, 22, 48, 244), Color::rgba(11, 13, 32, 248), true);
     // Title with gradient marker bar + quiet count line.
     g.fill_grad(16.0, 22.0, 3.0, 18.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
     g.text(27.0, 32.0, "Playlists", 19.0, W_SEMI, HOME_TEXT, Align::Left);
@@ -2659,6 +2674,13 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
             draw_home_button(g, r, label, hit == PlsHit::AddNew, view.hover == Some(hit), 13.0);
         }
     }
+}
+
+pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
+    // Glossy glass shell (home landing theme).
+    home_glass(g, 0.0, 0.0, w, h, 18.0, false);
+    let rows = pls_rows(view, w);
+    draw_pls_header(g, w, view, &rows);
     if view.entries.is_empty() {
         draw_logo(g, w / 2.0, h / 2.0 - 70.0, 72.0);
         g.text(w / 2.0, h / 2.0 - 8.0, "No playlists yet", 15.0, W_SEMI, HOME_TEXT, Align::Center);
@@ -2741,6 +2763,7 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
         }
     }
     g.pop_clip();
+    draw_pls_header(g, w, view, &rows);
 }
 
 // ── Home landing (3x2 grid, mockup) ─────────────────────────────────────────
