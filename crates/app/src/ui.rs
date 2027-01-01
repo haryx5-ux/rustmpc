@@ -150,6 +150,46 @@ pub struct PlsView<'a> {
     pub current: Option<&'a Path>,
 }
 
+/// Hit targets of the docked current-playlist side panel (mockup).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlDockHit {
+    Close,
+    Search,
+    More,
+    Add,
+    Remove,
+    Clear,
+    Sort,
+    Shuffle,
+    Item(usize),
+}
+
+pub struct PlDockView<'a> {
+    pub items: &'a [PlItemData],
+    pub query: &'a str,
+    pub search_focus: bool,
+    pub hover: Option<PlDockHit>,
+    pub scroll: f32,
+    pub pl_index: usize,
+    pub pl_selected: &'a [bool],
+    pub idle: bool,
+    pub show_durations: bool,
+    pub hide_missing: bool,
+    pub repeat_mode: u8,
+    pub playlist_name: &'a str,
+}
+
+/// Whether `item` passes the panel's search query (case-insensitive name match).
+pub fn pl_dock_visible(item: &PlItemData, query: &str, hide_missing: bool) -> bool {
+    if hide_missing && !item.exists() {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    item.name().to_lowercase().contains(&query.to_lowercase())
+}
+
 /// Left-panel navigation entries, in mockup order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NavItem {
@@ -246,6 +286,7 @@ pub struct Snapshot<'a> {
     pub pl_show_durations: bool,
     pub pl_hide_missing: bool,
     pub pl_props: Option<usize>,
+    pub pl_dock: Option<PlDockView<'a>>,
     pub lib: Option<LibView<'a>>,
     pub nav: Option<NavView>,
     pub pls: Option<PlsView<'a>>,
@@ -281,6 +322,9 @@ pub const PAD: f32 = 8.0;
 pub const NAV_W: f32 = 252.0;
 /// Right playlist dock width (cuts the video area, mockup-style).
 pub const RIGHT_DOCK_W: f32 = 344.0;
+/// Current-playlist dock (mockup right panel): wider than the Playlists
+/// manager so rows breathe; still cuts the video area like a dock.
+pub const PL_DOCK_W: f32 = 360.0;
 
 pub const SPEEDS: [(f64, &str); 7] = [
     (0.25, "0.25\u{d7}"),
@@ -1664,7 +1708,9 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows.push(RowKind::Info(format!("Audio: {}", info.audio_codec)));
             PopupModel { width: 316.0, rows }
         }
-        Popup::Playlist => playlist_model(snap),
+        // The Playlist surface is a docked side panel now (see
+        // draw_pl_dock); popup_model keeps it out of the generic row path.
+        Popup::Playlist => PopupModel { width: 0.0, rows: Vec::new() },
         Popup::PlaylistMenu => PopupModel {
             width: 262.0,
             rows: vec![
@@ -1723,44 +1769,321 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
     }
 }
 
-fn playlist_model(snap: &Snapshot) -> PopupModel {
-    let total_ms: u64 = snap.playlist.iter().filter_map(|i| i.duration_ms).sum();
-    let missing = snap.playlist.iter().filter(|i| !i.exists()).count();
-    let title = if snap.playlist_name.is_empty() {
-        "Playlist".to_string()
-    } else {
-        format!("Playlist \u{2014} {}", snap.playlist_name)
-    };
-    let mut rows = vec![RowKind::Title(title)];
-    let mut summary = format!("{} items", snap.playlist.len());
-    if total_ms > 0 {
-        summary += &format!("  \u{b7}  {}", fmt_time(total_ms as f64 / 1000.0));
+// ── Docked playlist side panel (mockup right panel) ──────────────────────
+
+const PLD_HEAD_H: f32 = 44.0; // header: "MPC Playlist (N items)" + search + ⋯
+const PLD_SEARCH_H: f32 = 40.0; // search field row
+const PLD_LIST_TOP: f32 = PLD_HEAD_H + PLD_SEARCH_H + 2.0;
+const PLD_ROW_H: f32 = 38.0; // "01.  Name — 00:01:45"
+const PLD_FOOT_H: f32 = 52.0; // footer: Add File / Remove / Clear / Sort / Shuffle
+/// Bottom reserve when the docked panel is open: the footer stays above the
+/// bottom controls strip (BOTTOM_H), so the list never hides behind it.
+pub const PLD_BOTTOM_RESERVE: f32 = BOTTOM_H + PLD_FOOT_H;
+
+fn pl_dock_rects(w: f32, _h: f32) -> Vec<(PlDockHit, f32, f32, f32, f32)> {
+    let x0 = 12.0;
+    let iw = (w - 24.0).max(60.0);
+    let mut out = vec![
+        (PlDockHit::Search, x0, PLD_HEAD_H + 4.0, iw, 32.0),
+        (PlDockHit::More, w - 48.0, 6.0, 36.0, 32.0),
+    ];
+    // Footer actions: evenly split, icons + label, like the mockup.
+    let labels = [
+        PlDockHit::Add,
+        PlDockHit::Remove,
+        PlDockHit::Clear,
+        PlDockHit::Sort,
+        PlDockHit::Shuffle,
+    ];
+    let fw = (iw - 4.0 * 8.0) / 5.0;
+    for (i, hit) in labels.iter().enumerate() {
+        out.push((*hit, x0 + i as f32 * (fw + 8.0), 8.0, fw, 36.0));
     }
-    if missing > 0 {
-        summary += &format!("  \u{b7}  {missing} missing");
+    out
+}
+
+/// Row hit rects in panel-local coords; shared by drawing and hit-testing.
+/// Footer rects are reported separately (they live in footer-local coords,
+/// handled by the caller) — this returns only the scrollable item rows.
+pub fn pl_dock_items(view: &PlDockView) -> Vec<(usize, f32)> {
+    view.items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| pl_dock_visible(it, view.query, view.hide_missing))
+        .map(|(i, _)| (i, 0.0))
+        .collect()
+}
+
+pub fn pl_dock_row_rects(view: &PlDockView, w: f32) -> Vec<(PlDockHit, f32, f32, f32, f32)> {
+    let mut out = Vec::new();
+    let mut y = PLD_LIST_TOP;
+    for (idx, _) in pl_dock_items(view) {
+        out.push((PlDockHit::Item(idx), 12.0, y, (w - 24.0).max(60.0), PLD_ROW_H));
+        y += PLD_ROW_H;
     }
-    match snap.repeat_mode {
-        1 => summary += "  \u{b7}  repeat playlist",
-        2 => summary += "  \u{b7}  repeat one",
-        3 => summary += "  \u{b7}  shuffle",
+    out
+}
+
+pub fn pl_dock_content_h(view: &PlDockView) -> f32 {
+    PLD_LIST_TOP + pl_dock_items(view).len() as f32 * PLD_ROW_H + 12.0
+}
+
+/// Scroll range for the item list: the viewport is the panel minus the
+/// header/search block and the footer reserve (bottom controls strip).
+pub fn pl_dock_scroll_max(view: &PlDockView, h: f32) -> f32 {
+    let viewport = (h - PLD_LIST_TOP - PLD_BOTTOM_RESERVE).max(0.0);
+    (pl_dock_content_h(view) - PLD_LIST_TOP - viewport).max(0.0)
+}
+
+/// Hit test inside the dock: header/footer buttons (footer coords are
+/// panel-local with the footer drawn at `h - PLD_BOTTOM_RESERVE`) and rows.
+pub fn pl_dock_hit(view: &PlDockView, w: f32, h: f32, x: f32, y: f32) -> Option<PlDockHit> {
+    let foot_top = h - PLD_BOTTOM_RESERVE;
+    if y >= foot_top {
+        // Footer-local: same layout as the footer row, shifted by foot_top.
+        for (hit, rx, ry, rw, rh) in pl_dock_rects(w, h) {
+            if matches!(
+                hit,
+                PlDockHit::Add | PlDockHit::Remove | PlDockHit::Clear | PlDockHit::Sort | PlDockHit::Shuffle
+            ) {
+                if x >= rx && x < rx + rw && y >= foot_top + ry && y < foot_top + ry + rh {
+                    return Some(hit);
+                }
+            }
+        }
+        return None;
+    }
+    for (hit, rx, ry, rw, rh) in pl_dock_rects(w, h) {
+        if matches!(hit, PlDockHit::Search | PlDockHit::More)
+            && x >= rx && x < rx + rw && y >= ry && y < ry + rh
+        {
+            return Some(hit);
+        }
+    }
+    for (hit, rx, ry, rw, rh) in pl_dock_row_rects(view, w) {
+        let sy = ry - view.scroll;
+        if x >= rx && x < rx + rw && y >= sy && y < sy + rh {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn pl_dock_footer_icon(g: &mut Gfx, hit: PlDockHit, cx: f32, cy: f32, col: Color) {
+    let sw = 1.6;
+    match hit {
+        PlDockHit::Add => {
+            g.line(cx - 6.0, cy, cx + 6.0, cy, col, sw);
+            g.line(cx, cy - 6.0, cx, cy + 6.0, col, sw);
+        }
+        PlDockHit::Remove => {
+            g.line(cx - 6.0, cy, cx + 6.0, cy, col, sw);
+            g.line(cx - 3.0, cy - 3.0, cx - 3.0, cy + 3.0, col, sw);
+            g.line(cx + 3.0, cy - 3.0, cx + 3.0, cy + 3.0, col, sw);
+        }
+        PlDockHit::Clear => {
+            g.polyline(
+                &[(cx - 7.0, cy - 6.0), (cx - 4.0, cy - 8.0), (cx + 4.0, cy - 8.0), (cx + 7.0, cy - 6.0)],
+                col,
+                sw,
+            );
+            g.polyline(
+                &[(cx - 5.0, cy - 6.0), (cx - 5.0, cy + 7.0), (cx + 5.0, cy + 7.0), (cx + 5.0, cy - 6.0)],
+                col,
+                sw,
+            );
+            g.line(cx - 3.0, cy - 2.0, cx - 3.0, cy + 4.0, col, sw);
+            g.line(cx + 3.0, cy - 2.0, cx + 3.0, cy + 4.0, col, sw);
+        }
+        PlDockHit::Sort => {
+            g.polyline(&[(cx - 3.0, cy - 7.0), (cx - 3.0, cy + 4.0), (cx - 6.0, cy + 1.0), (cx - 3.0, cy + 4.0), (cx, cy + 1.0)], col, sw);
+            g.polyline(&[(cx + 4.0, cy - 4.0), (cx + 4.0, cy + 7.0), (cx + 1.0, cy + 4.0), (cx + 4.0, cy + 7.0), (cx + 7.0, cy + 4.0)], col, sw);
+        }
+        PlDockHit::Shuffle => {
+            g.polyline(&[(cx - 7.0, cy - 6.0), (cx - 3.0, cy - 6.0), (cx + 3.0, cy + 6.0), (cx + 7.0, cy + 6.0)], col, sw);
+            g.polyline(&[(cx - 7.0, cy + 6.0), (cx - 3.0, cy + 6.0), (cx + 3.0, cy - 6.0), (cx + 7.0, cy - 6.0)], col, sw);
+            g.polyline(&[(cx - 7.0, cy - 6.0), (cx - 7.0, cy + 6.0)], col, sw);
+            g.polyline(&[(cx + 7.0, cy - 6.0), (cx + 7.0, cy + 6.0)], col, sw);
+        }
         _ => {}
     }
-    rows.push(RowKind::Label(summary));
-    rows.push(item("Add files\u{2026}", "Ctrl+O", false, Action::PlAddFiles));
-    rows.push(item("Shuffle", "Ctrl+R", false, Action::PlShuffle));
-    rows.push(item("Save playlist", "Ctrl+S", false, Action::PlSave));
-    rows.push(item("Save playlist as\u{2026}", "", false, Action::PlSaveAs));
-    rows.push(RowKind::Sep);
-    if snap.playlist.is_empty() {
-        rows.push(RowKind::Info("Playlist is empty \u{2014} add files or drop a .mpcpl here".into()));
+}
+
+fn pl_dock_footer_label(hit: PlDockHit) -> &'static str {
+    match hit {
+        PlDockHit::Add => "Add File",
+        PlDockHit::Remove => "Remove",
+        PlDockHit::Clear => "Clear",
+        PlDockHit::Sort => "Sort",
+        PlDockHit::Shuffle => "Shuffle",
+        _ => "",
     }
-    for (i, it) in snap.playlist.iter().enumerate() {
-        if snap.pl_hide_missing && !it.exists() {
+}
+
+/// Docked playlist side panel, mockup-style: header with item count, a
+/// search field, plain numbered rows ("01.  Name — 00:01:45"), and a
+/// footer action bar. Uses only the shared dark theme; no other surface
+/// changes. Current item gets the accent treatment; missing files dim.
+pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
+    let accent = accent();
+    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
+    g.line(0.5, 0.0, 0.5, h, white_a(26), 1.0);
+
+    let total = view.items.len();
+    let visible = pl_dock_items(view).len();
+    let title = if total == 1 {
+        format!("MPC Playlist (1 item)")
+    } else {
+        format!("MPC Playlist ({total} items)")
+    };
+    // Header row.
+    let shown = if !view.query.is_empty() && visible != total {
+        format!("{title}  ·  {visible} shown")
+    } else {
+        title
+    };
+    g.text(16.0, PLD_HEAD_H / 2.0, &shown, 15.0, W_SEMI, PANEL_TEXT, Align::Left);
+    if view.hover == Some(PlDockHit::More) {
+        g.fill_rect(w - 48.0, 6.0, 36.0, 32.0, white_a(14), 8.0);
+    }
+    for dx in [-5.0f32, 0.0, 5.0] {
+        g.fill_circle(w - 30.0 + dx, PLD_HEAD_H / 2.0, 1.7, PANEL_DIM);
+    }
+    // Sub-line: name + mode, kept quiet like the mockup's status row.
+    let mode = match view.repeat_mode {
+        1 => " · repeat playlist",
+        2 => " · repeat one",
+        3 => " · shuffle",
+        _ => "",
+    };
+    if !view.playlist_name.is_empty() {
+        g.text(
+            16.0,
+            PLD_HEAD_H + 6.0,
+            &format!("{} · {total} items{mode}", view.playlist_name),
+            11.5,
+            W_REG,
+            PANEL_DIM,
+            Align::Left,
+        );
+    }
+
+    // Search field (visual only; typing is handled by the host).
+    let search = pl_dock_rects(w, h)
+        .into_iter()
+        .find(|(hit, ..)| *hit == PlDockHit::Search)
+        .map(|(_, x, y, rw, rh)| (x, y, rw, rh))
+        .unwrap_or((12.0, PLD_HEAD_H + 4.0, (w - 24.0).max(60.0), 32.0));
+    let focused = view.search_focus;
+    if focused || view.hover == Some(PlDockHit::Search) {
+        g.stroke_rect(search.0 + 0.5, search.1 + 0.5, search.2 - 1.0, search.3 - 1.0, 8.0, accent, 1.0);
+    }
+    g.fill_rect(search.0, search.1, search.2, search.3, white_a(if focused { 12 } else { 8 }), 8.0);
+    g.stroke_rect(search.0 + 0.5, search.1 + 0.5, search.2 - 1.0, search.3 - 1.0, 8.0, white_a(26), 1.0);
+    // Magnifier.
+    let (mx, my) = (search.0 + 14.0, search.1 + search.3 / 2.0);
+    g.fill_circle(mx, my, 5.5, Color::rgba(158, 162, 172, 255));
+    g.line(mx + 3.5, my + 3.5, mx + 7.0, my + 7.0, PANEL_DIM, 1.6);
+    if view.query.is_empty() {
+        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, "Search", 12.5, W_REG, PANEL_DIM, Align::Left);
+    } else {
+        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, &view.query, 12.5, W_REG, PANEL_TEXT, Align::Left);
+    }
+    if focused {
+        let tw = g.text_w(&view.query, 12.5, W_REG);
+        g.line(search.0 + 28.0 + tw + 1.0, search.1 + 7.0, search.0 + 28.0 + tw + 1.0, search.1 + search.3 - 7.0, accent, 1.2);
+    }
+
+    // Items.
+    if view.items.is_empty() {
+        draw_logo(g, w / 2.0, h / 2.0 - 60.0, 64.0);
+        g.text(w / 2.0, h / 2.0 - 6.0, "Playlist is empty", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Add files, or drop a .mpcpl / .m3u here.", 12.5, W_REG, PANEL_DIM, Align::Center);
+    } else if visible == 0 {
+        g.text(w / 2.0, h / 2.0 - 6.0, "No matches", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Try a different search.", 12.5, W_REG, PANEL_DIM, Align::Center);
+    } else {
+        g.push_clip(0.0, PLD_LIST_TOP, w, h - PLD_LIST_TOP - PLD_BOTTOM_RESERVE);
+        for (hit, x, y0, rw, rh) in pl_dock_row_rects(view, w) {
+            let PlDockHit::Item(idx) = hit else { continue };
+            let y = y0 - view.scroll;
+            if y + rh < PLD_LIST_TOP || y > h {
+                continue;
+            }
+            let Some(it) = view.items.get(idx) else { continue };
+            let current = idx == view.pl_index && !view.idle;
+            let marked = view.pl_selected.get(idx).copied().unwrap_or(false);
+            let hover = view.hover == Some(hit);
+            if current {
+                g.fill_rect(x, y + 1.0, rw, rh - 2.0, Color::rgba(accent.r, accent.g, accent.b, 44), 8.0);
+            } else if marked {
+                g.fill_rect(x, y + 1.0, rw, rh - 2.0, white_a(16), 8.0);
+            } else if hover {
+                g.fill_rect(x, y + 1.0, rw, rh - 2.0, white_a(8), 8.0);
+            }
+            if current {
+                g.fill_rect(x + 2.0, y + 8.0, 3.0, rh - 16.0, accent, 1.5);
+            }
+            let exists = it.exists();
+            let num_col = if current { accent } else { PANEL_DIM };
+            g.text(
+                x + 34.0,
+                y + rh / 2.0,
+                &format!("{:02}.", idx + 1),
+                12.5,
+                if current { W_SEMI } else { W_REG },
+                num_col,
+                Align::Right,
+            );
+            let dur = if view.show_durations {
+                it.duration_ms.map(|d| fmt_time(d as f64 / 1000.0)).unwrap_or_else(|| "--:--".into())
+            } else {
+                String::new()
+            };
+            let dw = if dur.is_empty() { 0.0 } else { g.text_w(&dur, 12.5, W_REG) + 12.0 };
+            if !dur.is_empty() {
+                g.text(x + rw - 10.0, y + rh / 2.0, &dur, 12.5, W_REG, if current { accent } else { PANEL_DIM }, Align::Right);
+            }
+            let name_col = if !exists {
+                Color::rgb(120, 96, 96)
+            } else if current {
+                Color::WHITE
+            } else {
+                PANEL_TEXT
+            };
+            let tx = x + 44.0;
+            let maxw = (x + rw - 10.0 - dw) - tx;
+            let label = if exists { it.name() } else { format!("{}  (missing)", it.name()) };
+            g.text_elided(tx, y + rh / 2.0, maxw.max(20.0), &label, 13.0, if current { W_SEMI } else { W_REG }, name_col);
+        }
+        g.pop_clip();
+    }
+
+    // Footer: divider + action bar (footer-local coords, anchored above the
+    // bottom controls strip).
+    let foot_top = h - PLD_BOTTOM_RESERVE;
+    g.line(12.0, foot_top, w - 12.0, foot_top, white_a(22), 1.0);
+    for (hit, x, y, rw, rh) in pl_dock_rects(w, h) {
+        if !matches!(
+            hit,
+            PlDockHit::Add | PlDockHit::Remove | PlDockHit::Clear | PlDockHit::Sort | PlDockHit::Shuffle
+        ) {
             continue;
         }
-        rows.push(RowKind::PlItem(i));
+        let fy = foot_top + y;
+        let hover = view.hover == Some(hit);
+        let empty = matches!(hit, PlDockHit::Remove | PlDockHit::Clear) && view.items.is_empty();
+        if hover && !empty {
+            g.fill_rect(x, fy, rw, rh, white_a(14), 9.0);
+            g.stroke_rect(x + 0.5, fy + 0.5, rw - 1.0, rh - 1.0, 8.5, white_a(34), 1.0);
+        }
+        let col = if empty { Color::rgba(158, 162, 172, 110) } else if hover { Color::WHITE } else { PANEL_TEXT };
+        let cy = fy + rh / 2.0;
+        // Icon left, label right after it (cells are narrow; centering
+        // made the label run over the icon).
+        pl_dock_footer_icon(g, hit, x + 12.0, cy, col);
+        g.text(x + 26.0, cy, pl_dock_footer_label(hit), 12.0, if hover { W_SEMI } else { W_REG }, col, Align::Left);
     }
-    PopupModel { width: 446.0, rows }
 }
 
 fn props_model(snap: &Snapshot) -> PopupModel {
@@ -1933,12 +2256,17 @@ const NAV_ITEMS: [(NavItem, &str); 9] = [
 ];
 
 /// Item rects in panel-local coords; shared by drawing and hit-testing.
+/// Section headings (Browse / Open / System) sit between groups; the
+/// geometry mirrors draw_left_panel's separators exactly.
 fn nav_rects(w: f32, _h: f32) -> Vec<(NavItem, f32, f32, f32, f32)> {
     let mut out = Vec::new();
-    let mut y = 96.0;
+    let mut y = 92.0;
     for (i, (item, _)) in NAV_ITEMS.iter().enumerate() {
         if i == 6 {
-            y += 18.0; // separator before Open file
+            y += 20.0; // separator + "Open" heading before Open file
+        }
+        if i == 8 {
+            y += 20.0; // separator + "System" heading before Settings
         }
         out.push((*item, 14.0, y, w - 28.0, 44.0));
         y += 48.0;
@@ -2033,34 +2361,53 @@ fn draw_nav_icon(g: &mut Gfx, item: NavItem, cx: f32, cy: f32, col: Color) {
     }
 }
 
+/// Left navigation drawer (mockup theme): logo + name header, section
+/// headings, pill-shaped rows with icon + label + count chip, an active
+/// accent state, and a stats card pinned to the bottom. Layout is shared
+/// with nav_rects so hit-testing never drifts from the paint.
 pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
     let accent = accent();
     glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
     g.line(w - 0.5, 0.0, w - 0.5, h, white_a(26), 1.0);
 
-    // Header: logo + name + version.
-    draw_logo(g, 38.0, 42.0, 44.0);
-    g.text(70.0, 34.0, "RustMPC", 17.0, W_SEMI, PANEL_TEXT, Align::Left);
-    g.text(
-        70.0,
-        55.0,
-        concat!("v", env!("CARGO_PKG_VERSION")),
-        11.5,
-        W_REG,
-        PANEL_DIM,
-        Align::Left,
-    );
+    // Header: logo + name + version, with a divider under it.
+    draw_logo(g, 38.0, 40.0, 44.0);
+    g.text(70.0, 32.0, "RustMPC", 17.0, W_SEMI, PANEL_TEXT, Align::Left);
+    g.text(70.0, 53.0, concat!("v", env!("CARGO_PKG_VERSION")), 11.5, W_REG, PANEL_DIM, Align::Left);
+    g.line(20.0, 76.0, w - 20.0, 76.0, white_a(22), 1.0);
+    g.text(28.0, 92.0 - 12.0, "BROWSE", 10.5, W_SEMI, PANEL_DIM, Align::Left);
 
-    for (item, x, y, rw, rh) in nav_rects(w, h) {
+    let rects = nav_rects(w, h);
+    let open_y = rects
+        .iter()
+        .find(|(item, ..)| *item == NavItem::OpenFile)
+        .map(|(_, _, y, ..)| *y - 20.0 + 12.0)
+        .unwrap_or(0.0);
+    if open_y > 0.0 {
+        g.line(20.0, open_y - 8.0, w - 20.0, open_y - 8.0, white_a(22), 1.0);
+        g.text(28.0, open_y, "OPEN", 10.5, W_SEMI, PANEL_DIM, Align::Left);
+    }
+    let settings_y = rects
+        .iter()
+        .find(|(item, ..)| *item == NavItem::Settings)
+        .map(|(_, _, y, ..)| *y - 20.0 + 12.0)
+        .unwrap_or(0.0);
+    if settings_y > 0.0 {
+        g.line(20.0, settings_y - 8.0, w - 20.0, settings_y - 8.0, white_a(22), 1.0);
+        g.text(28.0, settings_y, "SYSTEM", 10.5, W_SEMI, PANEL_DIM, Align::Left);
+    }
+
+    for (item, x, y, rw, rh) in rects {
         let label = NAV_ITEMS.iter().find(|(i, _)| *i == item).map(|(_, l)| *l).unwrap_or("");
         let active = nav.active == item;
         let hover = nav.hover == Some(item);
         let soon = item == NavItem::Music;
         if active {
             g.fill_rect(x, y, rw, rh, Color::rgba(accent.r, accent.g, accent.b, 52), 10.0);
-            g.fill_rect(x, y + 10.0, 3.0, rh - 20.0, accent, 1.5);
+            g.stroke_rect(x + 0.5, y + 0.5, rw - 1.0, rh - 1.0, 9.5, Color::rgba(accent.r, accent.g, accent.b, 120), 1.0);
+            g.fill_rect(x + 2.0, y + 10.0, 3.0, rh - 20.0, accent, 1.5);
         } else if hover {
-            g.fill_rect(x, y, rw, rh, white_a(14), 10.0);
+            g.fill_rect(x, y, rw, rh, white_a(12), 10.0);
         }
         let col = if soon {
             PANEL_DIM
@@ -2084,19 +2431,20 @@ pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
             g.text(x + rw - tw / 2.0 - 10.0, y + rh / 2.0, "Soon", 10.5, W_SEMI, PANEL_DIM, Align::Center);
         } else if let Some(n) = count {
             if n > 0 {
-                g.text(x + rw - 12.0, y + rh / 2.0, &n.to_string(), 12.0, W_REG, PANEL_DIM, Align::Right);
+                let tw = g.text_w(&n.to_string(), 11.5, W_SEMI) + 16.0;
+                g.fill_rect(x + rw - tw - 10.0, y + rh / 2.0 - 10.0, tw, 20.0, white_a(16), 10.0);
+                g.text(x + rw - tw / 2.0 - 10.0, y + rh / 2.0, &n.to_string(), 11.5, W_SEMI, PANEL_DIM, Align::Center);
             }
         }
     }
-    // Separator above Open file.
-    let sep_y = 96.0 + 6.0 * 48.0 + 9.0;
-    g.line(20.0, sep_y, w - 20.0, sep_y, white_a(22), 1.0);
 
-    // Footer stats card.
+    // Footer stats card: library totals, accent-tinted, pinned to the bottom.
+    // nav_rects starts at 92 with two +20 section gaps (516 + 44 = 560).
+    let last_y = 560.0;
     let fy = h - 92.0;
-    if fy > sep_y + 3.0 * 48.0 + 16.0 {
-        g.fill_rect(14.0, fy, w - 28.0, 76.0, white_a(10), 12.0);
-        g.stroke_rect(14.0, fy, w - 28.0, 76.0, 12.0, white_a(20), 1.0);
+    if fy > last_y + 12.0 {
+        g.fill_rect(14.0, fy, w - 28.0, 76.0, Color::rgba(accent.r, accent.g, accent.b, 18), 12.0);
+        g.stroke_rect(14.0, fy, w - 28.0, 76.0, 12.0, Color::rgba(accent.r, accent.g, accent.b, 60), 1.0);
         g.text(28.0, fy + 22.0, "Library", 12.5, W_SEMI, PANEL_TEXT, Align::Left);
         let line = format!("{} items  \u{b7}  {} favorites", nav.lib_count, nav.fav_count);
         g.text(28.0, fy + 44.0, &line, 12.0, W_REG, PANEL_DIM, Align::Left);

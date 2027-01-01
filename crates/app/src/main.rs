@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
-use ui::{Action, Control, HomeHit, HomeView, Layout, LibHit, LibView, NavItem, NavView, Panel, PlsHit, PlsView, Popup, PopupModel, RowKind, Snapshot};
+use ui::{Action, Control, HomeHit, HomeView, Layout, LibHit, LibView, NavItem, NavView, Panel, PlDockHit, PlDockView, PlsHit, PlsView, Popup, PopupModel, RowKind, Snapshot};
 use win::*;
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -84,6 +84,11 @@ pub struct App {
     overlay_state: i8,
     pl_show_durations: bool,
     pl_hide_missing: bool,
+    /// Search-box state for the docked playlist side panel (mockup).
+    pl_query: String,
+    pl_search_focus: bool,
+    pl_hover: Option<PlDockHit>,
+    pl_scroll: f32,
     playlist_name: String,
     pending_subtitle: Option<PathBuf>,
     pl_props: Option<usize>,
@@ -244,9 +249,15 @@ impl App {
             GetClientRect(self.main_wnd, &mut rc);
             let (cw, ch) = (rc.w().max(1), rc.h().max(1));
             let scale = self.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
-            // Right dock cuts the video area (mockup); left drawer overlays.
+            // Right docks cut the video area (mockup); the left drawer
+            // overlays. The playlist dock is wider than the Playlists one.
             let dock_px = if self.right_dock && !self.fullscreen {
-                (ui::RIGHT_DOCK_W * scale).round() as i32
+                let dock_w = if self.popup == Some(Popup::Playlist) {
+                    ui::PL_DOCK_W
+                } else {
+                    ui::RIGHT_DOCK_W
+                };
+                (dock_w * scale).round() as i32
             } else {
                 0
             };
@@ -881,6 +892,7 @@ impl App {
         if self.popup == Some(Popup::Playlist) {
             self.close_popup();
         } else {
+            self.close_pl_menu();
             self.popup = Some(Popup::Playlist);
             self.sync_selection();
             if !self.pl_selected.iter().any(|s| *s) && !self.playlist.is_empty() {
@@ -888,9 +900,74 @@ impl App {
                 self.pl_selected[i] = true;
                 self.pl_anchor = i;
             }
-            let header = 36.0 + 26.0 + 30.0 * 3.0 + 9.0;
-            self.scroll = (header + self.index as f32 * 34.0 - 180.0).max(0.0);
+            self.pl_hover = None;
+            self.pl_scroll = 0.0;
             self.show_controls();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    /// Borrow the docked-playlist view (shared by paint and hit tests).
+    fn pl_dock_view_ref(&self) -> PlDockView<'_> {
+        PlDockView {
+            items: &self.playlist,
+            query: &self.pl_query,
+            search_focus: self.pl_search_focus,
+            hover: self.pl_hover,
+            scroll: self.pl_scroll,
+            pl_index: self.index,
+            pl_selected: &self.pl_selected,
+            idle: self.idle,
+            show_durations: self.pl_show_durations,
+            hide_missing: self.pl_hide_missing,
+            repeat_mode: self.repeat_mode,
+            playlist_name: &self.playlist_name,
+        }
+    }
+
+    fn pl_dock_activate(&mut self, hit: PlDockHit) {
+        match hit {
+            PlDockHit::Close => self.close_popup(),
+            PlDockHit::Search => {
+                self.pl_search_focus = true;
+                self.needs_repaint = true;
+            }
+            PlDockHit::More => {
+                let (w, _h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
+                self.pl_menu_pos = ((w - 264.0).max(8.0), 8.0);
+                self.pl_menu = Some(Popup::PlaylistMenu);
+                self.pl_menu_scroll = 0.0;
+            }
+            PlDockHit::Add => self.pl_add_files(),
+            PlDockHit::Remove => self.pl_remove(),
+            PlDockHit::Clear => self.handle_action(Action::PlClear),
+            PlDockHit::Sort => {
+                let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
+                self.pl_menu_pos = ((w - 264.0).max(8.0), h - 190.0);
+                self.pl_menu = Some(Popup::PlaylistSort);
+                self.pl_menu_scroll = 0.0;
+            }
+            PlDockHit::Shuffle => self.pl_shuffle(),
+            PlDockHit::Item(idx) => {
+                // Single click selects; double-click plays (see popup_proc).
+                if idx < self.playlist.len() {
+                    self.sync_selection();
+                    if key_down(VK_CONTROL as i32) {
+                        if idx < self.pl_selected.len() {
+                            self.pl_selected[idx] = !self.pl_selected[idx];
+                        }
+                        self.pl_anchor = idx;
+                    } else if key_down(VK_SHIFT as i32) {
+                        let (a, b) = (self.pl_anchor.min(idx), self.pl_anchor.max(idx));
+                        for (i, s) in self.pl_selected.iter_mut().enumerate() {
+                            *s = i >= a && i <= b;
+                        }
+                    } else {
+                        self.select_only(idx);
+                    }
+                }
+            }
         }
         self.needs_repaint = true;
         self.flush();
@@ -1761,8 +1838,33 @@ impl App {
         let v = (self.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
         self.handle_action(Action::SetVolume(v));
     }
-    /// WM_CHAR: search-box typing while the library is open.
+    /// WM_CHAR: search-box typing while the library is open, or while the
+    /// docked playlist side panel's search field is focused.
     fn handle_char(&mut self, c: char) -> bool {
+        if self.popup == Some(Popup::Playlist) && self.pl_search_focus {
+            match c {
+                '\u{8}' => {
+                    self.pl_query.pop();
+                }
+                '\r' | '\n' => {
+                    if let Some(i) = self.first_selected() {
+                        self.handle_action(Action::PlPlay(i));
+                    }
+                    return true;
+                }
+                '\u{1b}' => return true,
+                c if !c.is_control() => {
+                    if self.pl_query.chars().count() < 120 {
+                        self.pl_query.push(c);
+                    }
+                }
+                _ => return true,
+            }
+            self.pl_scroll = 0.0;
+            self.needs_repaint = true;
+            self.flush();
+            return true;
+        }
         if self.popup != Some(Popup::Library) || !self.lib_search_focus {
             return false;
         }
@@ -1804,6 +1906,40 @@ impl App {
         if ctrl && vk == 0x4C {
             self.toggle_library();
             return true;
+        }
+        // Docked playlist search: Escape leaves the field; arrows move the
+        // selection (handled by the pl_open block below, but a focused
+        // search field should never fall through to seek keys).
+        if self.popup == Some(Popup::Playlist) && self.pl_search_focus {
+            match vk {
+                VK_ESCAPE => {
+                    self.pl_search_focus = false;
+                    self.needs_repaint = true;
+                    self.flush();
+                    return true;
+                }
+                VK_RETURN => {
+                    if let Some(i) = self.first_selected() {
+                        self.handle_action(Action::PlPlay(i));
+                    }
+                    return true;
+                }
+                VK_UP | VK_DOWN => {
+                    if !self.playlist.is_empty() {
+                        let cur = self.first_selected().unwrap_or(self.index);
+                        let next = if vk == VK_UP {
+                            cur.saturating_sub(1)
+                        } else {
+                            (cur + 1).min(self.playlist.len() - 1)
+                        };
+                        self.select_only(next);
+                        self.needs_repaint = true;
+                        self.flush();
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
         }
         if self.popup == Some(Popup::Library) {
             let rect = self.lib_surface_rect();
@@ -2366,6 +2502,19 @@ impl App {
     }
 
     fn popup_mouse_move(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Playlist) && self.pl_menu.is_none() {
+            let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
+            let hit = {
+                let view = self.pl_dock_view_ref();
+                ui::pl_dock_hit(&view, w, h, lx, ly)
+            };
+            if hit != self.pl_hover {
+                self.pl_hover = hit;
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.popup == Some(Popup::Home) && self.pl_menu.is_none() {
             let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((0.0, 0.0));
             let hit = {
@@ -2438,6 +2587,10 @@ impl App {
             self.needs_repaint = true;
             self.flush();
         }
+        if self.pl_hover.take().is_some() {
+            self.needs_repaint = true;
+            self.flush();
+        }
         if self.lib_hover.take().is_some() {
             self.needs_repaint = true;
             self.flush();
@@ -2456,6 +2609,17 @@ impl App {
         unsafe {
             SetForegroundWindow(self.main_wnd);
             SetFocus(self.main_wnd);
+        }
+        if self.popup == Some(Popup::Playlist) && self.pl_menu.is_none() {
+            let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
+            let hit = {
+                let view = self.pl_dock_view_ref();
+                ui::pl_dock_hit(&view, w, h, lx, ly)
+            };
+            if let Some(hit) = hit {
+                self.pl_dock_activate(hit);
+            }
+            return;
         }
         if self.popup == Some(Popup::Home) && self.pl_menu.is_none() {
             let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((0.0, 0.0));
@@ -2549,6 +2713,10 @@ impl App {
     }
 
     fn popup_lbutton_up(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Playlist) && self.pl_menu.is_none() {
+            // Single click only selects (handled on down); release is a no-op.
+            return;
+        }
         if self.popup == Some(Popup::Home) && self.pl_menu.is_none() {
             return;
         }
@@ -2661,6 +2829,19 @@ impl App {
     }
 
     fn popup_wheel(&mut self, delta_lines: f32) {
+        if self.popup == Some(Popup::Playlist) && self.pl_menu.is_none() {
+            let h = self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0);
+            let max = {
+                let view = self.pl_dock_view_ref();
+                ui::pl_dock_scroll_max(&view, h)
+            };
+            if max > 0.0 {
+                self.pl_scroll = (self.pl_scroll - delta_lines * 84.0).clamp(0.0, max);
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.popup == Some(Popup::Home) && self.pl_menu.is_none() {
             let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((0.0, 0.0));
             let max = {
@@ -2722,7 +2903,9 @@ impl App {
 
     /// Paint dirty strips / popup and sync their visibility.
     fn flush(&mut self) {
-        let want_dock = self.popup == Some(Popup::Playlists);
+        // Both right docks (Playlists manager and the current playlist)
+        // cut the video area; the playlist dock is wider.
+        let want_dock = matches!(self.popup, Some(Popup::Playlists) | Some(Popup::Playlist));
         if want_dock != self.right_dock {
             self.right_dock = want_dock;
             self.layout();
@@ -2876,6 +3059,24 @@ impl App {
                 pl_show_durations: self.pl_show_durations,
                 pl_hide_missing: self.pl_hide_missing,
                 pl_props: self.pl_props,
+                pl_dock: if self.popup == Some(Popup::Playlist) {
+                    Some(PlDockView {
+                        items: &self.playlist,
+                        query: &self.pl_query,
+                        search_focus: self.pl_search_focus,
+                        hover: self.pl_hover,
+                        scroll: self.pl_scroll,
+                        pl_index: self.index,
+                        pl_selected: &self.pl_selected,
+                        idle: self.idle,
+                        show_durations: self.pl_show_durations,
+                        hide_missing: self.pl_hide_missing,
+                        repeat_mode: self.repeat_mode,
+                        playlist_name: &self.playlist_name,
+                    })
+                } else {
+                    None
+                },
                 lib: if self.popup == Some(Popup::Library) {
                     Some(LibView {
                         entries: &self.library.entries,
@@ -2999,6 +3200,33 @@ impl App {
                     model: PopupModel { width: 0.0, rows: Vec::new() },
                     content_h: ph,
                     scroll_max: 0.0,
+                    x: w_log - pw,
+                    y: 0.0,
+                    w: pw,
+                    h: ph,
+                });
+            } else if self.popup == Some(Popup::Playlist) {
+                // Docked side panel (mockup right panel): full client height,
+                // anchored at the right edge, video area cut by layout().
+                let (pw, ph) = (ui::PL_DOCK_W.min(w_log), ch_log);
+                let px = origin.x + ((w_log - pw) * scale).round() as i32;
+                overlay.paint_popup(px, origin.y, pw, ph, scale, |g, ww, hh| {
+                    if let Some(dock) = &snap.pl_dock {
+                        ui::draw_pl_dock(g, ww, hh, dock);
+                    }
+                });
+                // scroll_max from the snap's own view (same data as
+                // pl_dock_view_ref, without borrowing `self` under overlay).
+                let scroll_max = snap
+                    .pl_dock
+                    .as_ref()
+                    .map(|v| ui::pl_dock_scroll_max(v, ph))
+                    .unwrap_or(0.0);
+                self.pl_scroll = self.pl_scroll.min(scroll_max);
+                new_view = Some(PopupView {
+                    model: PopupModel { width: 0.0, rows: Vec::new() },
+                    content_h: ph,
+                    scroll_max,
                     x: w_log - pw,
                     y: 0.0,
                     w: pw,
@@ -3174,13 +3402,7 @@ impl App {
                 self.last_mouse_move = Instant::now();
             }
             "playlist" => {
-                self.popup = Some(Popup::Playlist);
-                self.sync_selection();
-                if !self.playlist.is_empty() {
-                    let i = self.index.min(self.playlist.len() - 1);
-                    self.pl_selected[i] = true;
-                }
-                self.scroll = 0.0;
+                self.toggle_playlist();
                 self.last_mouse_move = Instant::now();
             }
             "library" => {
@@ -4404,23 +4626,29 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             } else {
                 match app.popup {
                     Some(Popup::Playlist) => {
+                        // Docked side panel: rows are hit-tested by the dock
+                        // layout, and the context menu anchors inside it.
+                        let (w, h) = app.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
                         if app.pl_menu.is_some() {
                             // Re-right-clicking the panel while the menu
                             // is open just refreshes the menu position.
-                            if let Some(pv) = &app.popup_view { app.pl_menu_pos = (pv.x + lx, pv.y + ly); }
+                            if let Some(pv) = &app.popup_view {
+                                app.pl_menu_pos = (pv.x + lx, pv.y + ly);
+                            }
                             app.pl_menu_scroll = 0.0;
                         } else {
-                            if let Some(row) = app.popup_hit(lx, ly) {
-                                let pl_idx = match app.popup_view.as_ref().and_then(|pv| pv.model.rows.get(row)) {
-                                    Some(RowKind::PlItem(i)) => Some(*i),
-                                    _ => None,
-                                };
-                                if let Some(idx) = pl_idx {
-                                    app.sync_selection();
-                                    if !app.pl_selected.get(idx).copied().unwrap_or(false) { app.select_only(idx); }
+                            let view = app.pl_dock_view_ref();
+                            if let Some(PlDockHit::Item(idx)) = ui::pl_dock_hit(&view, w, h, lx, ly) {
+                                app.sync_selection();
+                                if !app.pl_selected.get(idx).copied().unwrap_or(false) {
+                                    app.select_only(idx);
                                 }
                             }
-                            if let Some(pv) = &app.popup_view { app.pl_menu_pos = (pv.x + lx, pv.y + ly); }
+                            if let Some(pv) = &app.popup_view {
+                                // Keep the menu inside the dock width.
+                                let mx = (pv.x + lx).min(pv.x + w - 272.0).max(pv.x + 8.0);
+                                app.pl_menu_pos = (mx, pv.y + ly);
+                            }
                             app.pl_menu = Some(Popup::PlaylistMenu);
                             app.pl_menu_scroll = 0.0;
                         }
@@ -4438,17 +4666,13 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_LBUTTONDBLCLK => {
-            if app.popup == Some(Popup::Playlist) {
-                if let Some(row) = app.popup_hit(lx, ly) {
-                    let pl_idx = match app.popup_view.as_ref().and_then(|pv| pv.model.rows.get(row)) {
-                        Some(RowKind::PlItem(i)) => Some(*i),
-                        _ => None,
-                    };
-                    if let Some(idx) = pl_idx {
-                        app.handle_action(Action::PlPlay(idx));
-                        app.needs_repaint = true;
-                        app.flush();
-                    }
+            if app.popup == Some(Popup::Playlist) && app.pl_menu.is_none() {
+                let (w, h) = app.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::PL_DOCK_W, 0.0));
+                let view = app.pl_dock_view_ref();
+                if let Some(PlDockHit::Item(idx)) = ui::pl_dock_hit(&view, w, h, lx, ly) {
+                    app.handle_action(Action::PlPlay(idx));
+                    app.needs_repaint = true;
+                    app.flush();
                 }
             }
             0
@@ -4784,6 +5008,10 @@ fn main() {
         overlay_state: -1,
             pl_show_durations: true,
             pl_hide_missing: false,
+            pl_query: String::new(),
+            pl_search_focus: false,
+            pl_hover: None,
+            pl_scroll: 0.0,
             playlist_name: String::new(),
             pending_subtitle: None,
             pl_props: None,
