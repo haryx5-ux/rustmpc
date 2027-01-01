@@ -99,6 +99,25 @@ pub enum Popup {
     Library,
     /// Left navigation drawer (overlay, hamburger toggle).
     Nav,
+    /// Right playlists manager panel (docked, cuts the video area).
+    Playlists,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlsHit {
+    Close,
+    AddNew,
+    ScanFolder,
+    Toggle(usize),
+    Play(usize),
+    Item(usize, usize),
+}
+
+pub struct PlsView<'a> {
+    pub entries: &'a [crate::playlists::PlsEntry],
+    pub hover: Option<PlsHit>,
+    pub scroll: f32,
+    pub current: Option<&'a Path>,
 }
 
 /// Left-panel navigation entries, in mockup order.
@@ -196,6 +215,7 @@ pub struct Snapshot<'a> {
     pub pl_props: Option<usize>,
     pub lib: Option<LibView<'a>>,
     pub nav: Option<NavView>,
+    pub pls: Option<PlsView<'a>>,
 }
 
 // ── Layout constants (logical px) ─────────────────────────────────────────────
@@ -1560,7 +1580,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         },
         Popup::PlaylistProps => props_model(snap),
         // Library is drawn/hit-tested by draw_library/lib_hit, not rows.
-        Popup::Library | Popup::Nav => PopupModel { width: 0.0, rows: Vec::new() },
+        Popup::Library | Popup::Nav | Popup::Playlists => PopupModel { width: 0.0, rows: Vec::new() },
     }
 }
 
@@ -1944,6 +1964,171 @@ pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
         let line2 = format!("{} in progress", nav.cont_count);
         g.text(28.0, fy + 62.0, &line2, 12.0, W_REG, PANEL_DIM, Align::Left);
     }
+}
+
+// ── Right playlists panel (mockup dock) ──────────────────────────────────────
+
+const PLS_LIST_TOP: f32 = 112.0;
+
+fn pls_rows(view: &PlsView, w: f32) -> Vec<(PlsHit, f32, f32, f32, f32)> {
+    let mut out = vec![
+        (PlsHit::Close, w - 48.0, 14.0, 36.0, 36.0),
+        (PlsHit::AddNew, 14.0, 62.0, 152.0, 36.0),
+        (PlsHit::ScanFolder, 174.0, 62.0, (w - 188.0).max(60.0), 36.0),
+    ];
+    let mut y = PLS_LIST_TOP;
+    for (i, e) in view.entries.iter().enumerate() {
+        out.push((PlsHit::Toggle(i), 12.0, y, w - 24.0, 54.0));
+        out.push((PlsHit::Play(i), w - 58.0, y + 9.0, 36.0, 36.0));
+        y += 58.0;
+        if e.expanded {
+            for j in 0..e.items.len() {
+                out.push((PlsHit::Item(i, j), 24.0, y, w - 36.0, 38.0));
+                y += 40.0;
+            }
+            y += 6.0;
+        }
+    }
+    out
+}
+
+fn pls_content_h(view: &PlsView) -> f32 {
+    let mut y = PLS_LIST_TOP;
+    for e in view.entries {
+        y += 58.0;
+        if e.expanded {
+            y += e.items.len() as f32 * 40.0 + 6.0;
+        }
+    }
+    y + 12.0
+}
+
+pub fn pls_scroll_max(view: &PlsView, h: f32) -> f32 {
+    (pls_content_h(view) - h).max(0.0)
+}
+
+pub fn pls_hit(view: &PlsView, w: f32, _h: f32, x: f32, y: f32) -> Option<PlsHit> {
+    // Play buttons win over the toggle row under them.
+    let rows = pls_rows(view, w);
+    for want_play in [true, false] {
+        for (hit, rx, ry, rw, rh) in &rows {
+            if matches!(hit, PlsHit::Play(_)) != want_play {
+                continue;
+            }
+            let sy = if *ry >= PLS_LIST_TOP { ry - view.scroll } else { *ry };
+            if x >= *rx && x < rx + rw && y >= sy && y < sy + rh {
+                return Some(*hit);
+            }
+        }
+    }
+    None
+}
+
+pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
+    let accent = accent();
+    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
+    g.line(0.5, 0.0, 0.5, h, white_a(26), 1.0);
+    g.text(16.0, 32.0, "Playlists", 19.0, W_SEMI, PANEL_TEXT, Align::Left);
+    let total: usize = view.entries.iter().map(|e| e.items.len()).sum();
+    g.text(
+        16.0,
+        52.0,
+        &format!("{} playlists  \u{b7}  {} items", view.entries.len(), total),
+        11.5,
+        W_REG,
+        PANEL_DIM,
+        Align::Left,
+    );
+    let rows = pls_rows(view, w);
+    let rect_of = |hit: PlsHit| rows.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
+    if let Some(r) = rect_of(PlsHit::Close) {
+        if view.hover == Some(PlsHit::Close) {
+            g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
+        }
+        let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
+        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+    }
+    for (hit, label) in [(PlsHit::AddNew, "+  Add playlist"), (PlsHit::ScanFolder, "Scan folder\u{2026}")] {
+        if let Some(r) = rect_of(hit) {
+            let hover = view.hover == Some(hit);
+            if hit == PlsHit::AddNew {
+                g.fill_rect(r.0, r.1, r.2, r.3, Color::rgba(accent.r, accent.g, accent.b, if hover { 235 } else { 205 }), 9.0);
+                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.0, W_SEMI, Color::WHITE, Align::Center);
+            } else {
+                g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 24 } else { 14 }), 9.0);
+                g.stroke_rect(r.0, r.1, r.2, r.3, 9.0, white_a(28), 1.0);
+                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.0, W_REG, PANEL_TEXT, Align::Center);
+            }
+        }
+    }
+    if view.entries.is_empty() {
+        draw_logo(g, w / 2.0, h / 2.0 - 70.0, 72.0);
+        g.text(w / 2.0, h / 2.0 - 8.0, "No playlists yet", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Add a playlist, or scan a folder of", 12.5, W_REG, PANEL_DIM, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 36.0, ".mpcpl / .m3u / .m3u8 / .pls files.", 12.5, W_REG, PANEL_DIM, Align::Center);
+        return;
+    }
+    g.push_clip(0.0, PLS_LIST_TOP - 4.0, w, h - PLS_LIST_TOP + 4.0);
+    for (hit, x, y0, rw, rh) in &rows {
+        if *y0 < PLS_LIST_TOP {
+            continue;
+        }
+        let y = y0 - view.scroll;
+        if y + rh < PLS_LIST_TOP || y > h {
+            continue;
+        }
+        match *hit {
+            PlsHit::Toggle(i) => {
+                let e = &view.entries[i];
+                let hover = view.hover == Some(PlsHit::Toggle(i));
+                g.fill_rect(*x, y, *rw, *rh, white_a(if hover { 18 } else { 10 }), 11.0);
+                let (cx, cy) = (x + 20.0, y + rh / 2.0);
+                if e.expanded {
+                    g.polyline(&[(cx - 5.0, cy - 2.5), (cx, cy + 3.0), (cx + 5.0, cy - 2.5)], PANEL_DIM, 1.7);
+                } else {
+                    g.polyline(&[(cx - 2.5, cy - 5.0), (cx + 3.0, cy), (cx - 2.5, cy + 5.0)], PANEL_DIM, 1.7);
+                }
+                draw_nav_icon(g, NavItem::Playlists, x + 44.0, cy, accent);
+                let name = g.elide(&e.name, 14.0, W_SEMI, rw - 118.0);
+                g.text(x + 64.0, y + 19.0, &name, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
+                let src = match e.source {
+                    crate::playlists::SRC_CREATED => "Created",
+                    crate::playlists::SRC_SCANNED => "Scanned",
+                    _ => "Recent",
+                };
+                g.text(x + 64.0, y + 38.0, &format!("{} items  \u{b7}  {src}", e.items.len()), 11.5, W_REG, PANEL_DIM, Align::Left);
+            }
+            PlsHit::Play(i) => {
+                let hover = view.hover == Some(PlsHit::Play(i));
+                let (cx, cy) = (x + 18.0, y + 18.0);
+                g.fill_circle(cx, cy, 16.0, Color::rgba(accent.r, accent.g, accent.b, if hover { 240 } else { 190 }));
+                g.fill_poly(&[(cx - 4.0, cy - 6.0), (cx - 4.0, cy + 6.0), (cx + 6.0, cy)], Color::WHITE);
+                let _ = i;
+            }
+            PlsHit::Item(i, j) => {
+                let e = &view.entries[i];
+                let item = &e.items[j];
+                let hover = view.hover == Some(PlsHit::Item(i, j));
+                let current = view.current == Some(item.path.as_path());
+                if current {
+                    g.fill_rect(*x, y, *rw, *rh, Color::rgba(accent.r, accent.g, accent.b, 44), 8.0);
+                } else if hover {
+                    g.fill_rect(*x, y, *rw, *rh, white_a(14), 8.0);
+                }
+                let missing = !item.exists();
+                let col = if missing { PANEL_DIM } else if current { Color::WHITE } else { PANEL_TEXT };
+                g.text(x + 10.0, y + rh / 2.0, &format!("{}", j + 1), 11.5, W_REG, PANEL_DIM, Align::Left);
+                let name = g.elide(&item.name(), 13.0, W_REG, rw - 92.0);
+                g.text(x + 38.0, y + rh / 2.0, &name, 13.0, W_REG, col, Align::Left);
+                if let Some(d) = item.duration_ms {
+                    g.text(x + rw - 10.0, y + rh / 2.0, &fmt_time(d as f64 / 1000.0), 11.5, W_REG, PANEL_DIM, Align::Right);
+                }
+            }
+            _ => {}
+        }
+    }
+    g.pop_clip();
 }
 
 pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool, hover_library: bool) {

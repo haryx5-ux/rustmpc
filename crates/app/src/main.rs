@@ -5,6 +5,7 @@
 mod library;
 mod overlay;
 mod playlist;
+mod playlists;
 mod settings;
 mod ui;
 mod win;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
-use ui::{Action, Control, Layout, LibHit, LibView, NavItem, NavView, Panel, Popup, PopupModel, RowKind, Snapshot};
+use ui::{Action, Control, Layout, LibHit, LibView, NavItem, NavView, Panel, PlsHit, PlsView, Popup, PopupModel, RowKind, Snapshot};
 use win::*;
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -161,6 +162,11 @@ pub struct App {
     nav_hover: Option<NavItem>,
     nav_active: NavItem,
     right_dock: bool,
+    // Playlists manager (0.3.4): right docked panel state.
+    pls_store: playlists::PlsStore,
+    pls_entries: Vec<playlists::PlsEntry>,
+    pls_hover: Option<PlsHit>,
+    pls_scroll: f32,
 }
 
 impl App {
@@ -421,6 +427,9 @@ impl App {
             return;
         }
         self.playlist_name = source_name.unwrap_or_default();
+        if let Some(p) = &source_path {
+            self.pls_store.record_history(p);
+        }
         self.playlist_path = source_path;
         if items.len() == 1 && self.playlist_name.is_empty() {
             let file = items[0].path.clone();
@@ -967,10 +976,7 @@ impl App {
             NavItem::Library => self.open_library_tab(0),
             NavItem::Favorites => self.open_library_tab(1),
             NavItem::Continue => self.open_library_tab(2),
-            NavItem::Playlists => {
-                self.close_popup();
-                self.toggle_playlist();
-            }
+            NavItem::Playlists => self.open_playlists(),
             NavItem::Music => {
                 self.toast("Music arrives after the UI revamp".into());
             }
@@ -988,6 +994,81 @@ impl App {
                 self.needs_repaint = true;
                 self.flush();
             }
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pls_refresh(&mut self) {
+        let expanded: Vec<PathBuf> = self.pls_entries.iter().filter(|e| e.expanded).map(|e| e.path.clone()).collect();
+        self.pls_entries = playlists::collect(&self.pls_store);
+        for e in &mut self.pls_entries {
+            e.expanded = expanded.contains(&e.path);
+        }
+    }
+
+    fn open_playlists(&mut self) {
+        self.pls_refresh();
+        self.popup = Some(Popup::Playlists);
+        self.right_dock = true;
+        self.layout();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pls_play(&mut self, entry: usize, item: usize) {
+        let Some(e) = self.pls_entries.get(entry) else { return };
+        if e.items.is_empty() {
+            self.toast(format!("{} is empty", e.name));
+            self.flush();
+            return;
+        }
+        self.playlist = e.items.clone();
+        self.playlist_name = e.name.clone();
+        self.playlist_path = Some(e.path.clone());
+        self.index = item.min(self.playlist.len() - 1);
+        self.pls_store.record_history(&e.path.clone());
+        self.sync_selection();
+        self.play_current();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pls_activate(&mut self, hit: PlsHit) {
+        match hit {
+            PlsHit::Close => self.close_popup(),
+            PlsHit::AddNew => {
+                let items = self.playlist.clone();
+                match playlists::create_playlist(&items) {
+                    Some(path) => {
+                        self.pls_refresh();
+                        for e in &mut self.pls_entries {
+                            e.expanded = e.path == path;
+                        }
+                        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        self.toast(format!("Created {name} ({} items)", items.len()));
+                    }
+                    None => self.toast("Could not create playlist".into()),
+                }
+            }
+            PlsHit::ScanFolder => {
+                if let Some(folder) = open_folder_dialog(self.main_wnd) {
+                    if self.pls_store.add_folder(PathBuf::from(&folder)) {
+                        self.pls_refresh();
+                        self.toast(format!("{} playlists found", self.pls_entries.len()));
+                    } else {
+                        self.toast("Folder already scanned".into());
+                    }
+                }
+            }
+            PlsHit::Toggle(i) => {
+                if let Some(e) = self.pls_entries.get_mut(i) {
+                    e.expanded = !e.expanded;
+                }
+            }
+            PlsHit::Play(i) => self.pls_play(i, 0),
+            PlsHit::Item(i, j) => self.pls_play(i, j),
         }
         self.needs_repaint = true;
         self.flush();
@@ -2148,7 +2229,29 @@ impl App {
         ui::popup_hit(&pv.model, pv.content_h, self.pl_menu_scroll, lx, ly)
     }
 
+    fn pls_view_ref(&self) -> PlsView<'_> {
+        PlsView {
+            entries: &self.pls_entries,
+            hover: self.pls_hover,
+            scroll: self.pls_scroll,
+            current: if self.idle { None } else { self.playlist.get(self.index).map(|i| i.path.as_path()) },
+        }
+    }
+
     fn popup_mouse_move(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Playlists) && self.pl_menu.is_none() {
+            let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::RIGHT_DOCK_W, 0.0));
+            let hit = {
+                let view = self.pls_view_ref();
+                ui::pls_hit(&view, w, h, lx, ly)
+            };
+            if hit != self.pls_hover {
+                self.pls_hover = hit;
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
             let hit = ui::nav_hit(ui::NAV_W, self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0), lx, ly);
             if hit != self.nav_hover {
@@ -2183,6 +2286,10 @@ impl App {
     }
 
     fn popup_mouse_leave(&mut self) {
+        if self.pls_hover.take().is_some() {
+            self.needs_repaint = true;
+            self.flush();
+        }
         if self.nav_hover.take().is_some() {
             self.needs_repaint = true;
             self.flush();
@@ -2205,6 +2312,17 @@ impl App {
         unsafe {
             SetForegroundWindow(self.main_wnd);
             SetFocus(self.main_wnd);
+        }
+        if self.popup == Some(Popup::Playlists) && self.pl_menu.is_none() {
+            let (w, h) = self.popup_view.as_ref().map(|v| (v.w, v.h)).unwrap_or((ui::RIGHT_DOCK_W, 0.0));
+            let hit = {
+                let view = self.pls_view_ref();
+                ui::pls_hit(&view, w, h, lx, ly)
+            };
+            if let Some(hit) = hit {
+                self.pls_activate(hit);
+            }
+            return;
         }
         if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
             let hit = ui::nav_hit(ui::NAV_W, self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0), lx, ly);
@@ -2276,6 +2394,9 @@ impl App {
     }
 
     fn popup_lbutton_up(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Playlists) && self.pl_menu.is_none() {
+            return;
+        }
         if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
             return;
         }
@@ -2382,6 +2503,19 @@ impl App {
     }
 
     fn popup_wheel(&mut self, delta_lines: f32) {
+        if self.popup == Some(Popup::Playlists) && self.pl_menu.is_none() {
+            let h = self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0);
+            let max = {
+                let view = self.pls_view_ref();
+                ui::pls_scroll_max(&view, h)
+            };
+            if max > 0.0 {
+                self.pls_scroll = (self.pls_scroll - delta_lines * 84.0).clamp(0.0, max);
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
             let rect = self.lib_surface_rect();
             let max = {
@@ -2417,6 +2551,11 @@ impl App {
 
     /// Paint dirty strips / popup and sync their visibility.
     fn flush(&mut self) {
+        let want_dock = self.popup == Some(Popup::Playlists);
+        if want_dock != self.right_dock {
+            self.right_dock = want_dock;
+            self.layout();
+        }
         if !self.controls_visible {
             unsafe {
                 if IsWindowVisible(self.top_wnd) != 0 {
@@ -2591,7 +2730,17 @@ impl App {
                         lib_count: self.library.entries.len(),
                         fav_count: self.library.entries.iter().filter(|e| e.favorite).count(),
                         cont_count: self.library.entries.iter().filter(|e| e.in_progress()).count(),
-                        playlist_count: self.playlist.len(),
+                        playlist_count: self.pls_entries.len(),
+                    })
+                } else {
+                    None
+                },
+                pls: if self.popup == Some(Popup::Playlists) {
+                    Some(PlsView {
+                        entries: &self.pls_entries,
+                        hover: self.pls_hover,
+                        scroll: self.pls_scroll,
+                        current: if self.idle { None } else { self.playlist.get(self.index).map(|i| i.path.as_path()) },
                     })
                 } else {
                     None
@@ -2630,6 +2779,23 @@ impl App {
                     w: nw,
                     h: nh,
                 });
+            } else if self.popup == Some(Popup::Playlists) {
+                let (pw, ph) = (ui::RIGHT_DOCK_W.min(w_log), ch_log);
+                let px = origin.x + ((w_log - pw) * scale).round() as i32;
+                overlay.paint_popup(px, origin.y, pw, ph, scale, |g, ww, hh| {
+                    if let Some(pls) = &snap.pls {
+                        ui::draw_right_panel(g, ww, hh, pls);
+                    }
+                });
+                new_view = Some(PopupView {
+                    model: PopupModel { width: 0.0, rows: Vec::new() },
+                    content_h: ph,
+                    scroll_max: 0.0,
+                    x: w_log - pw,
+                    y: 0.0,
+                    w: pw,
+                    h: ph,
+                });
             } else if self.popup == Some(Popup::Library) {
                 let rect = lib_rect;
                 let px = origin.x + (rect.0 * scale).round() as i32;
@@ -2657,7 +2823,7 @@ impl App {
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
                     Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
-                    Popup::Library | Popup::Nav => (ch_log - 16.0).max(120.0), // handled above
+                    Popup::Library | Popup::Nav | Popup::Playlists => (ch_log - 16.0).max(120.0), // handled above
                 };
                 let content_h = full_h.min(avail);
                 let wh = content_h + 2.0 * ui::PAD;
@@ -2665,14 +2831,14 @@ impl App {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
                     Popup::Panel(_) | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
-                    Popup::Library | Popup::Nav => 12.0,
+                    Popup::Library | Popup::Nav | Popup::Playlists => 12.0,
                 };
                 let y_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Playlist | Popup::PlaylistProps => 42.0,
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
-                    Popup::Library | Popup::Nav => 42.0,
+                    Popup::Library | Popup::Nav | Popup::Playlists => 42.0,
                 };
                 let scroll = self.scroll.min((full_h - content_h).max(0.0));
                 let px = origin.x + (x_log * scale).round() as i32;
@@ -2733,6 +2899,12 @@ impl App {
         match d {
             "menu" => self.toggle_popup(Popup::Menu),
             "nav" => self.toggle_popup(Popup::Nav),
+            "playlists" => {
+                self.open_playlists();
+                if let Some(e) = self.pls_entries.first_mut() {
+                    e.expanded = true;
+                }
+            }
             "speed" => self.toggle_popup(Popup::Panel(Panel::Speed)),
             "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
             "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
@@ -3226,6 +3398,16 @@ impl App {
                 let ok = nav_open && hit == Some(NavItem::Favorites) && self.popup == Some(Popup::Library) && self.lib_tab == 1;
                 self.st_log(format!("ST43 nav_drawer {}", if ok { "PASS" } else { "FAIL" }));
                 self.close_popup();
+                self.nav_activate(NavItem::Playlists);
+                let docked = self.popup == Some(Popup::Playlists) && self.right_dock;
+                if !self.pls_entries.is_empty() {
+                    self.pls_activate(PlsHit::Toggle(0));
+                }
+                let expanded = self.pls_entries.first().map(|e| e.expanded).unwrap_or(true);
+                self.pls_activate(PlsHit::Close);
+                self.flush();
+                let ok = docked && expanded && self.popup.is_none() && !self.right_dock;
+                self.st_log(format!("ST44 playlists_dock entries={} {}", self.pls_entries.len(), if ok { "PASS" } else { "FAIL" }));
                 self.library.folders = std::mem::take(&mut self.st_lib_folders);
                 self.library.entries = std::mem::take(&mut self.st_lib_entries);
                 self.library.save();
@@ -4424,6 +4606,10 @@ fn main() {
             nav_hover: None,
             nav_active: NavItem::Home,
             right_dock: false,
+            pls_store: playlists::PlsStore::load(),
+            pls_entries: Vec::new(),
+            pls_hover: None,
+            pls_scroll: 0.0,
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);

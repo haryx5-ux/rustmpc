@@ -6,7 +6,7 @@
 MPC-class CPU and memory use, a modern glass UI, and playback that works out of
 the box. No ffmpeg to install, nothing to configure: unzip and play.
 
-> Beta (v0.3.3). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+> Beta (v0.3.4). Windows 10/11 x64 only. Expect rough edges; issues welcome.
 
 ## Why
 
