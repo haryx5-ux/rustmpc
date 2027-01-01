@@ -1240,6 +1240,23 @@ impl App {
                 }
                 self.popup = Some(Popup::Home);
             }
+            HomeHit::OpenFolder => {
+                self.close_popup();
+                self.handle_action(Action::OpenFolder);
+            }
+            HomeHit::StreamUrl => self.toast("Stream URL \u{2014} coming soon".into()),
+            HomeHit::LoadPlaylist => {
+                let files = open_playlist_dialog(self.main_wnd, &self.settings.last_folder);
+                if !files.is_empty() {
+                    self.close_popup();
+                    self.open_paths(files.into_iter().map(PathBuf::from).collect());
+                } else {
+                    self.popup = Some(Popup::Home);
+                }
+            }
+            HomeHit::Settings => self.popup = Some(Popup::Panel(Panel::Settings)),
+            HomeHit::OpenFavorites => self.open_library_tab(1),
+            HomeHit::Soon(_) => self.toast("Coming soon".into()),
             HomeHit::OpenLibrary => self.open_library_tab(0),
             HomeHit::OpenPlaylists => self.open_playlists(),
             HomeHit::Entry(i) => self.home_play_entry(i),
@@ -1253,12 +1270,7 @@ impl App {
                     }
                 }
             }
-            HomeHit::FolderToggle(fi) => {
-                self.home_refresh();
-                if let Some(v) = self.home_folder_expanded.get_mut(fi) {
-                    *v = !*v;
-                }
-            }
+            HomeHit::FolderToggle(_fi) => self.open_library_tab(0),
             HomeHit::Playlist(i) => {
                 self.pls_play(i, 0);
                 self.close_popup();
@@ -3875,7 +3887,7 @@ impl App {
                 let recent_ok = !self.recent.items.is_empty();
                 let hit = {
                     let view = self.home_view_ref();
-                    ui::home_hit(&view, 1280.0, 720.0, 1210.0, 45.0)
+                    ui::home_hit(&view, 1280.0, 720.0, 640.0, 662.0)
                 };
                 self.home_activate(HomeHit::Close);
                 let ok = home_open && recent_ok && hit == Some(HomeHit::AddFolder) && self.popup.is_none();
