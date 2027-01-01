@@ -6,7 +6,7 @@
 MPC-class CPU and memory use, a modern glass UI, and playback that works out of
 the box. No ffmpeg to install, nothing to configure: unzip and play.
 
-> Beta (v0.3.4). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+> Beta (v0.4.0). Windows 10/11 x64 only. Expect rough edges; issues welcome.
 
 ## Why
 
@@ -25,6 +25,10 @@ RustMPC rebuilds that formula in Rust:
 ## Features
 
 - Video + music playback, mixed playlists
+- **Music mode**: audio files open on a now-playing screen with album art,
+  title/artist/album tags and format info. The **Music** tab (library,
+  left nav, Home tile) lists songs with search, sort, grid/list and
+  favorites; audio-only files skip the video output entirely
 - **MPC playlist files**: `.mpcpl` (open, edit, save, save-as), `.m3u/.m3u8`,
   `.pls` — per-item subtitles attached, missing files marked and skipped
 - Full playlist panel: multi-select, shuffle, sort, copy/paste (files or text),
@@ -71,7 +75,6 @@ SHA-256, and packages the zip.
 
 ## Roadmap
 
-- Music mode
 - Single-instance, file associations, mini-player
 - YouTube/online links and picture viewer (later phases)
 
