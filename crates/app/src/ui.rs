@@ -298,10 +298,10 @@ pub struct Snapshot<'a> {
 pub const TOP_H: f32 = 64.0;
 /// Top strip height: gradient (64) + room for the OSD pill below the menu button.
 pub const TOP_STRIP_H: f32 = 96.0;
-pub const BOTTOM_H: f32 = 136.0;
+pub const BOTTOM_H: f32 = 168.0;
 pub const SIDE: f32 = 20.0;
-pub const SEEK_FROM_BOTTOM: f32 = 84.0;
-pub const ROW_FROM_BOTTOM: f32 = 27.0;
+pub const SEEK_FROM_BOTTOM: f32 = 116.0;
+pub const ROW_FROM_BOTTOM: f32 = 59.0;
 pub const BTN_BOX: f32 = 28.0;
 pub const BTN_STEP: f32 = 32.0;
 pub const VOL_W: f32 = 90.0;
@@ -718,7 +718,7 @@ pub fn hit_bottom(lay: &Layout, fullscreen: bool, lx: f32, ly: f32) -> Option<Co
     let half = BTN_STEP / 2.0;
 
     for (_, x, cw, is_dec) in &lay.chips {
-        if *is_dec && lx >= *x && lx < x + cw && ly >= lay.seek_y + 10.0 && ly < lay.seek_y + 42.0 {
+        if *is_dec && lx >= *x && lx < x + cw && ly >= BOTTOM_H - 38.0 && ly < BOTTOM_H - 6.0 {
             return Some(Control::DecoderChip);
         }
     }
@@ -1276,7 +1276,7 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
     for (label, x, cw, is_dec) in &lay.chips {
         let hover = *is_dec && snap.hover == Some(Control::DecoderChip);
         let open = *is_dec && snap.popup == Some(Popup::Panel(Panel::Decoder));
-        let cy = seek_y + 12.0;
+        let cy = BOTTOM_H - 36.0;
         if *is_dec {
             g.fill_pill(*x, cy, *cw, 27.0, Color::rgba(accent.r, accent.g, accent.b, if hover || open { 90 } else { 55 }));
             g.stroke_rect(*x, cy, *cw, 27.0, 13.5, Color::rgba(accent.r, accent.g, accent.b, 150), 1.0);
