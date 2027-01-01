@@ -97,6 +97,31 @@ pub enum Popup {
     PlaylistOptions,
     PlaylistProps,
     Library,
+    /// Left navigation drawer (overlay, hamburger toggle).
+    Nav,
+}
+
+/// Left-panel navigation entries, in mockup order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NavItem {
+    Home,
+    Library,
+    Playlists,
+    Music,
+    Favorites,
+    Continue,
+    OpenFile,
+    OpenFolder,
+    Settings,
+}
+
+pub struct NavView {
+    pub hover: Option<NavItem>,
+    pub active: NavItem,
+    pub lib_count: usize,
+    pub fav_count: usize,
+    pub cont_count: usize,
+    pub playlist_count: usize,
 }
 
 /// Interactive elements of the overlay.
@@ -170,6 +195,7 @@ pub struct Snapshot<'a> {
     pub pl_hide_missing: bool,
     pub pl_props: Option<usize>,
     pub lib: Option<LibView<'a>>,
+    pub nav: Option<NavView>,
 }
 
 // ── Layout constants (logical px) ─────────────────────────────────────────────
@@ -197,6 +223,10 @@ pub const OSD_TOP: f32 = MENU_Y + BTN_BOX / 2.0 + 11.0;
 pub const KNOB_INSET: f32 = 7.5;
 pub const VOL_MAX: f64 = 130.0;
 pub const PAD: f32 = 8.0;
+/// Left navigation drawer width (overlay).
+pub const NAV_W: f32 = 252.0;
+/// Right playlist dock width (cuts the video area, mockup-style).
+pub const RIGHT_DOCK_W: f32 = 344.0;
 
 pub const SPEEDS: [(f64, &str); 7] = [
     (0.25, "0.25\u{d7}"),
@@ -917,7 +947,7 @@ pub fn draw_top(g: &mut Gfx, snap: &Snapshot) {
 
     // Menu button (hamburger) with soft glow, like the filename beside it.
     let mc = (MENU_X, MENU_Y);
-    if snap.popup == Some(Popup::Menu) {
+    if matches!(snap.popup, Some(Popup::Menu) | Some(Popup::Nav)) {
         lit_bg(g, mc);
     }
     button_bg(g, mc, snap, Control::Menu);
@@ -1530,7 +1560,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         },
         Popup::PlaylistProps => props_model(snap),
         // Library is drawn/hit-tested by draw_library/lib_hit, not rows.
-        Popup::Library => PopupModel { width: 0.0, rows: Vec::new() },
+        Popup::Library | Popup::Nav => PopupModel { width: 0.0, rows: Vec::new() },
     }
 }
 
@@ -1727,6 +1757,193 @@ pub fn idle_library_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
 pub fn draw_logo(g: &mut Gfx, cx: f32, cy: f32, size: f32) {
     static LOGO: &[u8] = include_bytes!("../assets/logo-256.bgra");
     g.draw_thumb(u64::MAX, LOGO, 256, 256, cx - size / 2.0, cy - size / 2.0, size, size);
+}
+
+// ── Left navigation panel (mockup drawer) ─────────────────────────────────────
+
+const NAV_ITEMS: [(NavItem, &str); 9] = [
+    (NavItem::Home, "Home"),
+    (NavItem::Library, "Library"),
+    (NavItem::Playlists, "Playlists"),
+    (NavItem::Music, "Music"),
+    (NavItem::Favorites, "Favorites"),
+    (NavItem::Continue, "Continue"),
+    (NavItem::OpenFile, "Open file\u{2026}"),
+    (NavItem::OpenFolder, "Open folder\u{2026}"),
+    (NavItem::Settings, "Settings"),
+];
+
+/// Item rects in panel-local coords; shared by drawing and hit-testing.
+fn nav_rects(w: f32, _h: f32) -> Vec<(NavItem, f32, f32, f32, f32)> {
+    let mut out = Vec::new();
+    let mut y = 96.0;
+    for (i, (item, _)) in NAV_ITEMS.iter().enumerate() {
+        if i == 6 {
+            y += 18.0; // separator before Open file
+        }
+        out.push((*item, 14.0, y, w - 28.0, 44.0));
+        y += 48.0;
+    }
+    out
+}
+
+pub fn nav_hit(w: f32, h: f32, x: f32, y: f32) -> Option<NavItem> {
+    nav_rects(w, h)
+        .into_iter()
+        .find(|(_, rx, ry, rw, rh)| x >= *rx && x < rx + rw && y >= *ry && y < ry + rh)
+        .map(|(item, ..)| item)
+}
+
+fn draw_nav_icon(g: &mut Gfx, item: NavItem, cx: f32, cy: f32, col: Color) {
+    let sw = 1.7;
+    match item {
+        NavItem::Home => {
+            g.polyline(&[(cx - 9.0, cy + 1.0), (cx, cy - 8.0), (cx + 9.0, cy + 1.0)], col, sw);
+            g.polyline(
+                &[(cx - 6.5, cy - 1.0), (cx - 6.5, cy + 8.0), (cx + 6.5, cy + 8.0), (cx + 6.5, cy - 1.0)],
+                col,
+                sw,
+            );
+        }
+        NavItem::Library => {
+            g.stroke_rect(cx - 9.0, cy - 8.0, 18.0, 16.0, 2.5, col, sw);
+            for dx in [-5.5f32, 5.5] {
+                for dy in [-4.5f32, 0.0, 4.5] {
+                    g.fill_circle(cx + dx, cy + dy, 1.3, col);
+                }
+            }
+            g.fill_poly(&[(cx - 2.5, cy - 4.0), (cx - 2.5, cy + 4.0), (cx + 3.5, cy)], col);
+        }
+        NavItem::Playlists => {
+            for dy in [-6.0f32, 0.0, 6.0] {
+                g.line(cx - 9.0, cy + dy, cx + 2.0, cy + dy, col, sw);
+            }
+            g.fill_poly(&[(cx + 4.0, cy - 4.5), (cx + 4.0, cy + 4.5), (cx + 10.0, cy)], col);
+        }
+        NavItem::Music => {
+            g.line(cx + 4.0, cy - 8.0, cx + 4.0, cy + 5.0, col, sw);
+            g.line(cx + 4.0, cy - 8.0, cx + 9.0, cy - 6.0, col, sw);
+            g.fill_circle(cx + 0.5, cy + 6.0, 3.6, col);
+        }
+        NavItem::Favorites => {
+            g.fill_poly(&star_points(cx, cy, 9.0), col);
+        }
+        NavItem::Continue => {
+            let mut pts = Vec::new();
+            for k in 0..=24 {
+                let a = k as f32 / 24.0 * std::f32::consts::TAU;
+                pts.push((cx + 8.5 * a.cos(), cy + 8.5 * a.sin()));
+            }
+            g.polyline(&pts, col, sw);
+            g.line(cx, cy, cx, cy - 5.0, col, sw);
+            g.line(cx, cy, cx + 3.5, cy + 1.5, col, sw);
+        }
+        NavItem::OpenFile | NavItem::OpenFolder => {
+            g.polyline(
+                &[
+                    (cx - 9.0, cy + 7.0),
+                    (cx - 9.0, cy - 6.0),
+                    (cx - 3.0, cy - 6.0),
+                    (cx - 1.0, cy - 3.5),
+                    (cx + 9.0, cy - 3.5),
+                    (cx + 9.0, cy + 7.0),
+                    (cx - 9.0, cy + 7.0),
+                ],
+                col,
+                sw,
+            );
+            if item == NavItem::OpenFolder {
+                g.line(cx, cy - 1.0, cx, cy + 5.0, col, sw);
+                g.line(cx - 3.0, cy + 2.0, cx + 3.0, cy + 2.0, col, sw);
+            }
+        }
+        NavItem::Settings => {
+            g.fill_circle(cx, cy, 3.2, col);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_4;
+                g.line(
+                    cx + 5.5 * a.cos(),
+                    cy + 5.5 * a.sin(),
+                    cx + 8.5 * a.cos(),
+                    cy + 8.5 * a.sin(),
+                    col,
+                    sw,
+                );
+            }
+        }
+    }
+}
+
+pub fn draw_left_panel(g: &mut Gfx, w: f32, h: f32, nav: &NavView) {
+    let accent = accent();
+    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
+    g.line(w - 0.5, 0.0, w - 0.5, h, white_a(26), 1.0);
+
+    // Header: logo + name + version.
+    draw_logo(g, 38.0, 42.0, 44.0);
+    g.text(70.0, 34.0, "RustMPC", 17.0, W_SEMI, PANEL_TEXT, Align::Left);
+    g.text(
+        70.0,
+        55.0,
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        11.5,
+        W_REG,
+        PANEL_DIM,
+        Align::Left,
+    );
+
+    for (item, x, y, rw, rh) in nav_rects(w, h) {
+        let label = NAV_ITEMS.iter().find(|(i, _)| *i == item).map(|(_, l)| *l).unwrap_or("");
+        let active = nav.active == item;
+        let hover = nav.hover == Some(item);
+        let soon = item == NavItem::Music;
+        if active {
+            g.fill_rect(x, y, rw, rh, Color::rgba(accent.r, accent.g, accent.b, 52), 10.0);
+            g.fill_rect(x, y + 10.0, 3.0, rh - 20.0, accent, 1.5);
+        } else if hover {
+            g.fill_rect(x, y, rw, rh, white_a(14), 10.0);
+        }
+        let col = if soon {
+            PANEL_DIM
+        } else if active {
+            Color::WHITE
+        } else {
+            PANEL_TEXT
+        };
+        draw_nav_icon(g, item, x + 24.0, y + rh / 2.0, if active { accent } else { col });
+        g.text(x + 46.0, y + rh / 2.0, label, 14.0, if active { W_SEMI } else { W_REG }, col, Align::Left);
+        let count = match item {
+            NavItem::Library => Some(nav.lib_count),
+            NavItem::Favorites => Some(nav.fav_count),
+            NavItem::Continue => Some(nav.cont_count),
+            NavItem::Playlists => Some(nav.playlist_count),
+            _ => None,
+        };
+        if soon {
+            let tw = g.text_w("Soon", 10.5, W_SEMI) + 14.0;
+            g.fill_rect(x + rw - tw - 10.0, y + rh / 2.0 - 9.0, tw, 18.0, white_a(16), 9.0);
+            g.text(x + rw - tw / 2.0 - 10.0, y + rh / 2.0, "Soon", 10.5, W_SEMI, PANEL_DIM, Align::Center);
+        } else if let Some(n) = count {
+            if n > 0 {
+                g.text(x + rw - 12.0, y + rh / 2.0, &n.to_string(), 12.0, W_REG, PANEL_DIM, Align::Right);
+            }
+        }
+    }
+    // Separator above Open file.
+    let sep_y = 96.0 + 6.0 * 48.0 + 9.0;
+    g.line(20.0, sep_y, w - 20.0, sep_y, white_a(22), 1.0);
+
+    // Footer stats card.
+    let fy = h - 92.0;
+    if fy > sep_y + 3.0 * 48.0 + 16.0 {
+        g.fill_rect(14.0, fy, w - 28.0, 76.0, white_a(10), 12.0);
+        g.stroke_rect(14.0, fy, w - 28.0, 76.0, 12.0, white_a(20), 1.0);
+        g.text(28.0, fy + 22.0, "Library", 12.5, W_SEMI, PANEL_TEXT, Align::Left);
+        let line = format!("{} items  \u{b7}  {} favorites", nav.lib_count, nav.fav_count);
+        g.text(28.0, fy + 44.0, &line, 12.0, W_REG, PANEL_DIM, Align::Left);
+        let line2 = format!("{} in progress", nav.cont_count);
+        g.text(28.0, fy + 62.0, &line2, 12.0, W_REG, PANEL_DIM, Align::Left);
+    }
 }
 
 pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool, hover_library: bool) {

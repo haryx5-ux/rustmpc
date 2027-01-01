@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
-use ui::{Action, Control, Layout, LibHit, LibView, Panel, Popup, PopupModel, RowKind, Snapshot};
+use ui::{Action, Control, Layout, LibHit, LibView, NavItem, NavView, Panel, Popup, PopupModel, RowKind, Snapshot};
 use win::*;
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -157,6 +157,10 @@ pub struct App {
     st_lib_folders: Vec<PathBuf>,
     st_lib_entries: Vec<library::Entry>,
     st_wheel_pos: f64,
+    // UI revamp shell (0.3.3+): left drawer state, right dock state.
+    nav_hover: Option<NavItem>,
+    nav_active: NavItem,
+    right_dock: bool,
 }
 
 impl App {
@@ -222,8 +226,15 @@ impl App {
             let mut rc = Rect::default();
             GetClientRect(self.main_wnd, &mut rc);
             let (cw, ch) = (rc.w().max(1), rc.h().max(1));
-            MoveWindow(self.video_wnd, 0, 0, cw, ch, 1);
             let scale = self.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            // Right dock cuts the video area (mockup); left drawer overlays.
+            let dock_px = if self.right_dock && !self.fullscreen {
+                (ui::RIGHT_DOCK_W * scale).round() as i32
+            } else {
+                0
+            };
+            let vw = (cw - dock_px).max(1);
+            MoveWindow(self.video_wnd, 0, 0, vw, ch, 1);
             let top_h = (ui::TOP_STRIP_H * scale).round() as i32;
             let bot_h = (ui::BOTTOM_H * scale).round() as i32;
             if IsIconic(self.main_wnd) != 0 {
@@ -926,6 +937,57 @@ impl App {
                 self.lib_start_scan();
             }
             self.show_controls();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn open_library_tab(&mut self, tab: u8) {
+        self.lib_tab = tab;
+        if self.popup == Some(Popup::Library) {
+            self.lib_refresh_view();
+            self.needs_repaint = true;
+            self.flush();
+        } else {
+            self.toggle_library();
+        }
+    }
+
+    fn nav_activate(&mut self, item: NavItem) {
+        if item != NavItem::Music {
+            self.nav_active = item;
+        }
+        match item {
+            NavItem::Home => {
+                self.close_popup();
+                if !self.idle {
+                    self.toast("Home landing arrives in 0.3.5".into());
+                }
+            }
+            NavItem::Library => self.open_library_tab(0),
+            NavItem::Favorites => self.open_library_tab(1),
+            NavItem::Continue => self.open_library_tab(2),
+            NavItem::Playlists => {
+                self.close_popup();
+                self.toggle_playlist();
+            }
+            NavItem::Music => {
+                self.toast("Music arrives after the UI revamp".into());
+            }
+            NavItem::OpenFile => {
+                self.close_popup();
+                self.handle_action(Action::OpenFile);
+            }
+            NavItem::OpenFolder => {
+                self.close_popup();
+                self.handle_action(Action::OpenFolder);
+            }
+            NavItem::Settings => {
+                self.popup = Some(Popup::Panel(Panel::Settings));
+                self.scroll = 0.0;
+                self.needs_repaint = true;
+                self.flush();
+            }
         }
         self.needs_repaint = true;
         self.flush();
@@ -1812,8 +1874,8 @@ impl App {
     fn activate_control(&mut self, c: Control) {
         match c {
             Control::Menu => {
-                self.menu_pos = (8.0, 42.0);
-                self.toggle_popup(Popup::Menu);
+                self.nav_hover = None;
+                self.toggle_popup(Popup::Nav);
             }
             Control::WinMin => self.handle_action(Action::Minimize),
             Control::WinMax => self.handle_action(Action::MaximizeToggle),
@@ -2087,6 +2149,15 @@ impl App {
     }
 
     fn popup_mouse_move(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
+            let hit = ui::nav_hit(ui::NAV_W, self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0), lx, ly);
+            if hit != self.nav_hover {
+                self.nav_hover = hit;
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
             let rect = self.lib_surface_rect();
             let hit = {
@@ -2112,6 +2183,10 @@ impl App {
     }
 
     fn popup_mouse_leave(&mut self) {
+        if self.nav_hover.take().is_some() {
+            self.needs_repaint = true;
+            self.flush();
+        }
         if self.lib_hover.take().is_some() {
             self.needs_repaint = true;
             self.flush();
@@ -2130,6 +2205,13 @@ impl App {
         unsafe {
             SetForegroundWindow(self.main_wnd);
             SetFocus(self.main_wnd);
+        }
+        if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
+            let hit = ui::nav_hit(ui::NAV_W, self.popup_view.as_ref().map(|v| v.h).unwrap_or(0.0), lx, ly);
+            if let Some(item) = hit {
+                self.nav_activate(item);
+            }
+            return;
         }
         if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
             let rect = self.lib_surface_rect();
@@ -2194,6 +2276,9 @@ impl App {
     }
 
     fn popup_lbutton_up(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Nav) && self.pl_menu.is_none() {
+            return;
+        }
         if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
             return;
         }
@@ -2499,6 +2584,18 @@ impl App {
                 } else {
                     None
                 },
+                nav: if self.popup == Some(Popup::Nav) {
+                    Some(NavView {
+                        hover: self.nav_hover,
+                        active: self.nav_active,
+                        lib_count: self.library.entries.len(),
+                        fav_count: self.library.entries.iter().filter(|e| e.favorite).count(),
+                        cont_count: self.library.entries.iter().filter(|e| e.in_progress()).count(),
+                        playlist_count: self.playlist.len(),
+                    })
+                } else {
+                    None
+                },
             };
 
             let Some(overlay) = self.overlay.as_mut() else { return };
@@ -2517,7 +2614,23 @@ impl App {
             self.layout = new_layout;
 
             let mut new_view: Option<PopupView> = None;
-            if self.popup == Some(Popup::Library) {
+            if self.popup == Some(Popup::Nav) {
+                let (nw, nh) = (ui::NAV_W.min(w_log), ch_log);
+                overlay.paint_popup(origin.x, origin.y, nw, nh, scale, |g, ww, hh| {
+                    if let Some(nav) = &snap.nav {
+                        ui::draw_left_panel(g, ww, hh, nav);
+                    }
+                });
+                new_view = Some(PopupView {
+                    model: PopupModel { width: 0.0, rows: Vec::new() },
+                    content_h: nh,
+                    scroll_max: 0.0,
+                    x: 0.0,
+                    y: 0.0,
+                    w: nw,
+                    h: nh,
+                });
+            } else if self.popup == Some(Popup::Library) {
                 let rect = lib_rect;
                 let px = origin.x + (rect.0 * scale).round() as i32;
                 let py = origin.y + (rect.1 * scale).round() as i32;
@@ -2544,7 +2657,7 @@ impl App {
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
                     Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
-                    Popup::Library => (ch_log - 16.0).max(120.0), // handled above
+                    Popup::Library | Popup::Nav => (ch_log - 16.0).max(120.0), // handled above
                 };
                 let content_h = full_h.min(avail);
                 let wh = content_h + 2.0 * ui::PAD;
@@ -2552,14 +2665,14 @@ impl App {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
                     Popup::Panel(_) | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
-                    Popup::Library => 12.0,
+                    Popup::Library | Popup::Nav => 12.0,
                 };
                 let y_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Playlist | Popup::PlaylistProps => 42.0,
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
-                    Popup::Library => 42.0,
+                    Popup::Library | Popup::Nav => 42.0,
                 };
                 let scroll = self.scroll.min((full_h - content_h).max(0.0));
                 let px = origin.x + (x_log * scale).round() as i32;
@@ -2619,6 +2732,7 @@ impl App {
     fn apply_debug(&mut self, d: &str) {
         match d {
             "menu" => self.toggle_popup(Popup::Menu),
+            "nav" => self.toggle_popup(Popup::Nav),
             "speed" => self.toggle_popup(Popup::Panel(Panel::Speed)),
             "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
             "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
@@ -2901,8 +3015,10 @@ impl App {
                 self.strip_lbutton_up(1, ui::MENU_X, ui::MENU_Y);
             }
             19 => {
-                let ok = self.popup == Some(Popup::Menu) && self.popup_view.is_some();
-                self.st_log(format!("ST19 menu_open={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                let ok = self.popup == Some(Popup::Nav) && self.popup_view.is_some();
+                self.st_log(format!("ST19 nav_open={ok} {}", if ok { "PASS" } else { "FAIL" }));
+                self.menu_pos = (8.0, 42.0);
+                self.popup = Some(Popup::Menu);
                 self.handle_action(Action::OpenSub(0));
                 self.flush();
                 self.st_click_popup_row(|text, right| (text == "Play" || text == "Pause") && right == "Space");
@@ -3103,6 +3219,13 @@ impl App {
                 let resume = self.library.entries.iter().map(|e| e.resume_secs).fold(0.0f64, f64::max);
                 let ok = resume <= 0.0 || (pos - resume).abs() < 8.0;
                 self.st_log(format!("ST42 lib_resume pos={pos:.1} resume={resume:.1} {}", if ok { "PASS" } else { "FAIL" }));
+                self.activate_control(Control::Menu);
+                let nav_open = self.popup == Some(Popup::Nav);
+                let hit = ui::nav_hit(ui::NAV_W, 800.0, 100.0, 96.0 + 4.0 * 48.0 + 22.0);
+                self.nav_activate(NavItem::Favorites);
+                let ok = nav_open && hit == Some(NavItem::Favorites) && self.popup == Some(Popup::Library) && self.lib_tab == 1;
+                self.st_log(format!("ST43 nav_drawer {}", if ok { "PASS" } else { "FAIL" }));
+                self.close_popup();
                 self.library.folders = std::mem::take(&mut self.st_lib_folders);
                 self.library.entries = std::mem::take(&mut self.st_lib_entries);
                 self.library.save();
@@ -4298,6 +4421,9 @@ fn main() {
             st_lib_folders: Vec::new(),
             st_lib_entries: Vec::new(),
             st_wheel_pos: 0.0,
+            nav_hover: None,
+            nav_active: NavItem::Home,
+            right_dock: false,
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
