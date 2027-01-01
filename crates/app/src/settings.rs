@@ -23,6 +23,7 @@ pub struct Settings {
     pub subdl_api_key: String,
     pub subs_langs: String,
     pub subs_auto: bool,
+    pub lyrics_auto: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +48,7 @@ impl Default for Settings {
             subdl_api_key: String::new(),
             subs_langs: "en,id".into(),
             subs_auto: true,
+            lyrics_auto: true,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Settings {
                 "subdl_api_key" => s.subdl_api_key = v.into(),
                 "subs_langs" => s.subs_langs = v.into(),
                 "subs_auto" => s.subs_auto = v == "yes",
+                "lyrics_auto" => s.lyrics_auto = v == "yes",
                 _ => {}
             }
         }
@@ -102,7 +105,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -122,6 +125,7 @@ impl Settings {
             self.subdl_api_key,
             self.subs_langs,
             if self.subs_auto { "yes" } else { "no" },
+            if self.lyrics_auto { "yes" } else { "no" },
         );
         // Preserve lines this build does not manage (e.g. a key added
         // by hand or by another version) instead of wiping them.
@@ -129,7 +133,7 @@ impl Settings {
             "volume", "muted", "speed", "hwdec", "subtitles_on", "sub_lang",
             "window_x", "window_y", "window_w", "window_h", "maximized",
             "libmpv_path", "last_folder", "scroll_seek_secs", "library_grid",
-            "library_sort", "subdl_api_key", "subs_langs", "subs_auto",
+            "library_sort", "subdl_api_key", "subs_langs", "subs_auto", "lyrics_auto",
         ];
         let mut text = text;
         if let Ok(old) = std::fs::read_to_string(settings_path()) {

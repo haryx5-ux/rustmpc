@@ -80,6 +80,7 @@ pub enum Action {
     PickSub(usize),
     ToggleSubsAuto,
     CycleSubsLangs,
+    ToggleLyricsAuto,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -292,6 +293,7 @@ pub struct Snapshot<'a> {
     pub sub_key_set: bool,
     pub sub_langs_label: &'a str,
     pub subs_auto: bool,
+    pub lyrics_auto: bool,
     /// (label, kind 0=busy 1=ok 2=error, pulse phase 0..1)
     pub sub_notice: Option<(&'a str, u8, f32)>,
     pub popup: Option<Popup>,
@@ -1782,6 +1784,12 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
                 if snap.subs_auto { "On" } else { "Off" },
                 snap.subs_auto,
                 Action::ToggleSubsAuto,
+            ));
+            rows.push(item(
+                "Lyrics on play (LRCLIB)",
+                if snap.lyrics_auto { "On" } else { "Off" },
+                snap.lyrics_auto,
+                Action::ToggleLyricsAuto,
             ));
             rows.push(item(
                 "Language order",
@@ -3391,6 +3399,8 @@ pub struct MusicView<'a> {
     pub meta: &'a str,
     /// Cover art: cache key, width, height, premultiplied BGRA pixels.
     pub cover: Option<(u64, u32, u32, &'a [u8])>,
+    /// Lyrics lines (start seconds, text), active index, synced flag.
+    pub lyrics: Option<(&'a [(f64, String)], i32, bool)>,
 }
 
 /// Album-art now-playing screen for audio-only playback (drawn on the main
@@ -3405,10 +3415,15 @@ pub fn draw_music(g: &mut Gfx, w: f32, h: f32, mv: &MusicView) {
 
     // Leave room for the bottom control strip.
     let area_h = (h - BOTTOM_H - 8.0).max(200.0);
-    let art = ((area_h * 0.52).min(w * 0.30)).clamp(150.0, 340.0);
+    let two_col = mv.lyrics.is_some() && w >= 900.0;
+    let art = if two_col {
+        ((area_h * 0.52).min(w * 0.24)).clamp(150.0, 320.0)
+    } else {
+        ((area_h * 0.52).min(w * 0.30)).clamp(150.0, 340.0)
+    };
     let text_h = 136.0;
     let top = ((area_h - (art + text_h)) / 2.0).max(24.0);
-    let cx = w / 2.0;
+    let cx = if two_col { w * 0.26 } else { w / 2.0 };
     let ax = cx - art / 2.0;
 
     // Cover card: soft shadow, glass edge, art or logo placeholder.
@@ -3426,7 +3441,7 @@ pub fn draw_music(g: &mut Gfx, w: f32, h: f32, mv: &MusicView) {
     g.stroke_rect(ax - 0.5, top - 0.5, art + 1.0, art + 1.0, 17.0, Color::rgba(180, 192, 255, 48), 1.0);
 
     // Track text block: title, artist / album, technical line.
-    let tw = (w - 120.0).max(200.0);
+    let tw = if two_col { (w * 0.44).max(200.0) } else { (w - 120.0).max(200.0) };
     let ty = top + art + 36.0;
     let title = g.elide(mv.title, 24.0, W_SEMI, tw);
     g.text(cx, ty, &title, 24.0, W_SEMI, Color::WHITE, Align::Center);
@@ -3437,6 +3452,49 @@ pub fn draw_music(g: &mut Gfx, w: f32, h: f32, mv: &MusicView) {
     if !mv.meta.is_empty() {
         let meta = g.elide(mv.meta, 12.5, W_REG, tw);
         g.text(cx, ty + 56.0, &meta, 12.5, W_REG, Color::rgb(120, 126, 146), Align::Center);
+    }
+
+    // Lyrics: window of lines around the active one.
+    if let Some((lines, active, _synced)) = mv.lyrics {
+        if !lines.is_empty() {
+            let (lx, lw, ly, lh) = if two_col {
+                (w * 0.50, w * 0.44, 48.0, (area_h - 72.0).max(160.0))
+            } else {
+                (60.0, (w - 120.0).max(200.0), ty + 92.0, (area_h - (ty + 92.0) - 8.0).max(0.0))
+            };
+            if lh >= 80.0 {
+                g.fill_rect(lx - 18.0, ly - 14.0, lw + 36.0, lh + 28.0, Color::rgba(16, 20, 34, 150), 18.0);
+                g.stroke_rect(lx - 18.0, ly - 14.0, lw + 36.0, lh + 28.0, 18.0, Color::rgba(180, 192, 255, 36), 1.0);
+                let row_h = 34.0;
+                let visible = ((lh / row_h) as i32).max(3);
+                let center = active.max(0);
+                let start = (center - visible / 2).clamp(0, (lines.len() as i32 - visible).max(0));
+                g.push_clip(lx - 18.0, ly - 14.0, lw + 36.0, lh + 28.0);
+                for row in 0..visible {
+                    let i = start + row;
+                    if i < 0 || i as usize >= lines.len() {
+                        continue;
+                    }
+                    let text = &lines[i as usize].1;
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let dist = (i - active).abs();
+                    let (size, weight, color) = if i == active {
+                        (19.0, W_SEMI, Color::rgb(accent.r, accent.g, accent.b))
+                    } else if dist == 1 {
+                        (16.0, W_REG, Color::rgb(205, 210, 226))
+                    } else if dist == 2 {
+                        (15.0, W_REG, Color::rgb(150, 156, 176))
+                    } else {
+                        (14.5, W_REG, Color::rgb(104, 110, 130))
+                    };
+                    let shown = g.elide(text, size, weight, lw);
+                    g.text(lx + lw / 2.0, ly + row as f32 * row_h + 8.0, &shown, size, weight, color, Align::Center);
+                }
+                g.pop_clip();
+            }
+        }
     }
 }
 

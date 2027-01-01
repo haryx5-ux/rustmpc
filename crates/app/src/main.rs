@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod library;
+mod lyrics;
 mod overlay;
 mod playlist;
 mod playlists;
@@ -204,6 +205,12 @@ pub struct App {
     sub_auto_at: Option<Instant>,
     /// Paths already auto-searched this session (no repeat searches).
     sub_auto_done: std::collections::HashSet<PathBuf>,
+    /// Current track lyrics (path they belong to, parsed lines).
+    lyrics: Option<(PathBuf, lyrics::Lyrics)>,
+    lyrics_active: i32,
+    lyrics_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Result<lyrics::Lyrics, String>)>>,
+    lyrics_at: Option<Instant>,
+    lyrics_done: std::collections::HashSet<PathBuf>,
 }
 
 enum SubEvent {
@@ -318,6 +325,122 @@ impl App {
         }
         self.sub_auto_done.insert(path);
         self.start_sub_search(true, false);
+    }
+
+    /// Lyrics on play: local .lrc first, else LRCLIB in background.
+    fn maybe_auto_lyrics(&mut self) {
+        let Some(at) = self.lyrics_at else { return };
+        if at.elapsed() < std::time::Duration::from_millis(1200) {
+            return;
+        }
+        self.lyrics_at = None;
+        if self.idle || self.lyrics_rx.is_some() {
+            return;
+        }
+        let Some(path) = self.current_path.clone() else { return };
+        if !library::is_audio(&path) {
+            return;
+        }
+        if self.lyrics.as_ref().map(|(p, _)| p == &path).unwrap_or(false) {
+            return;
+        }
+        self.lyrics = None;
+        self.lyrics_active = -1;
+        if let Some(l) = lyrics::load_local(&path) {
+            self.set_sub_notice("Lyrics loaded".into(), 1);
+            self.lyrics = Some((path, l));
+            self.needs_repaint = true;
+            return;
+        }
+        if !self.settings.lyrics_auto || self.lyrics_done.contains(&path) {
+            return;
+        }
+        self.info = self.player().media_info();
+        let (mut artist, mut title) = (self.info.artist.clone(), self.info.title.clone());
+        if title.trim().is_empty() || artist.trim().is_empty() {
+            // Incomplete tags: a "Artist - Title" file name is a matched
+            // pair, so it wins over a lone title/artist tag.
+            let (fa, ft) = lyrics::parse_filename(&path);
+            if !fa.is_empty() {
+                artist = fa;
+                title = ft;
+            } else {
+                if artist.trim().is_empty() {
+                    artist = fa;
+                }
+                if title.trim().is_empty() {
+                    title = ft;
+                }
+            }
+        }
+        if title.trim().is_empty() {
+            return;
+        }
+        let album = self.info.album.clone();
+        let dur = if self.info.duration > 0.0 { self.info.duration } else { self.player().duration() };
+        self.lyrics_done.insert(path.clone());
+        self.set_sub_notice("Searching lyrics\u{2026}".into(), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lyrics_rx = Some(rx);
+        std::thread::spawn(move || {
+            let r = lyrics::fetch(&artist, &title, &album, dur);
+            let _ = tx.send((path, r));
+        });
+    }
+
+    fn poll_lyrics(&mut self) {
+        let Some(rx) = &self.lyrics_rx else { return };
+        match rx.try_recv() {
+            Ok((path, Ok(l))) => {
+                self.lyrics_rx = None;
+                if self.current_path.as_ref() == Some(&path) {
+                    lyrics::save_local(&path, &l);
+                    self.set_sub_notice(if l.synced { "Lyrics active".into() } else { "Lyrics loaded".into() }, 1);
+                    self.lyrics = Some((path, l));
+                    self.lyrics_active = -1;
+                    self.needs_repaint = true;
+                }
+            }
+            Ok((path, Err(e))) => {
+                self.lyrics_rx = None;
+                if self.current_path.as_ref() == Some(&path) {
+                    self.set_sub_notice(e, 2);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.lyrics_rx = None,
+        }
+    }
+
+    /// Highlight follows playback position; repaint only on line change.
+    fn update_lyrics_active(&mut self) {
+        let Some((path, l)) = &self.lyrics else { return };
+        if self.current_path.as_ref() != Some(path) || !self.is_music() {
+            return;
+        }
+        let pos = self.player().position();
+        let active = if l.synced {
+            let mut a = -1i32;
+            for (i, (t, _)) in l.lines.iter().enumerate() {
+                if *t <= pos {
+                    a = i as i32;
+                } else {
+                    break;
+                }
+            }
+            a
+        } else {
+            let dur = self.player().duration();
+            if dur > 0.0 && !l.lines.is_empty() {
+                (((pos / dur) * l.lines.len() as f64) as i32).min(l.lines.len() as i32 - 1)
+            } else {
+                0
+            }
+        };
+        if active != self.lyrics_active {
+            self.lyrics_active = active;
+            self.needs_repaint = true;
+        }
     }
 
     fn pick_sub(&mut self, i: usize) {
@@ -955,6 +1078,15 @@ impl App {
                     "Auto-download subtitles on".into()
                 } else {
                     "Auto-download subtitles off".into()
+                });
+            }
+            Action::ToggleLyricsAuto => {
+                self.settings.lyrics_auto = !self.settings.lyrics_auto;
+                self.settings.save();
+                self.toast(if self.settings.lyrics_auto {
+                    "Lyrics on play on".into()
+                } else {
+                    "Lyrics on play off".into()
                 });
             }
             Action::CycleSubsLangs => {
@@ -3162,6 +3294,7 @@ impl App {
                         | Action::CycleScrollSeek
                         | Action::ToggleSubsAuto
                         | Action::CycleSubsLangs
+                        | Action::ToggleLyricsAuto
                 ));
         if !keep_open {
             self.close_popup();
@@ -3430,6 +3563,7 @@ impl App {
                 sub_key_set: !self.settings.subdl_api_key.trim().is_empty(),
                 sub_langs_label: &self.settings.subs_langs,
                 subs_auto: self.settings.subs_auto,
+                lyrics_auto: self.settings.lyrics_auto,
                 sub_notice: self.sub_notice.as_ref().map(|(label, kind, at)| {
                     (label.as_str(), *kind, (at.elapsed().as_secs_f32() % 1.0))
                 }),
@@ -4442,7 +4576,12 @@ impl App {
         let cover = ckey
             .and_then(|k| self.lib_thumbs.get(&k).map(|o| (k, o)))
             .and_then(|(k, o)| o.as_ref().map(|(pw, ph, px)| (k, *pw, *ph, px.as_slice())));
-        let mv = ui::MusicView { title: &title, sub: &sub, meta: &meta, cover };
+        let lyrics = self
+            .lyrics
+            .as_ref()
+            .filter(|(p, _)| p == &path)
+            .map(|(_, l)| (l.lines.as_slice(), self.lyrics_active, l.synced));
+        let mv = ui::MusicView { title: &title, sub: &sub, meta: &meta, cover, lyrics };
         unsafe {
             let mut rc = Rect::default();
             GetClientRect(self.main_wnd, &mut rc);
@@ -4460,6 +4599,9 @@ impl App {
         self.lib_poll();
         self.poll_subs();
         self.maybe_auto_subs();
+        self.poll_lyrics();
+        self.maybe_auto_lyrics();
+        self.update_lyrics_active();
         self.music_request_cover();
         if self.tick_count % 50 == 0 && !self.idle && !self.player().paused() {
             self.save_resume();
@@ -4503,6 +4645,7 @@ impl App {
                     if self.settings.subs_auto {
                         self.sub_auto_at = Some(Instant::now());
                     }
+                    self.lyrics_at = Some(Instant::now());
                     if !self.settings.subtitles_on {
                         self.player().select_sub(None);
                         self.info = self.player().media_info();
@@ -5653,6 +5796,11 @@ fn main() {
         sub_active_tries: 0,
         sub_auto_at: None,
         sub_auto_done: std::collections::HashSet::new(),
+        lyrics: None,
+        lyrics_active: -1,
+        lyrics_rx: None,
+        lyrics_at: None,
+        lyrics_done: std::collections::HashSet::new(),
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);

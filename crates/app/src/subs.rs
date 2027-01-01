@@ -103,7 +103,7 @@ fn release_score(file_tokens: &[String], release: &str) -> i32 {
     score
 }
 
-fn url_encode(s: &str) -> String {
+pub fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
@@ -180,7 +180,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
         None => (rest, "/"),
     };
     unsafe {
-        let session = Handle(WinHttpOpen(wide("RustMPC/0.4.5").as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0));
+        let session = Handle(WinHttpOpen(wide(concat!("RustMPC v", env!("CARGO_PKG_VERSION"), " (https://github.com/haryx5-ux/rustmpc)")).as_ptr(), 4, std::ptr::null(), std::ptr::null(), 0));
         if session.0.is_null() {
             return Err("WinHttpOpen failed".into());
         }
