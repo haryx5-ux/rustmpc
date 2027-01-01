@@ -1276,14 +1276,15 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
     for (label, x, cw, is_dec) in &lay.chips {
         let hover = *is_dec && snap.hover == Some(Control::DecoderChip);
         let open = *is_dec && snap.popup == Some(Popup::Panel(Panel::Decoder));
+        let cy = seek_y + 12.0;
         if *is_dec {
-            g.fill_pill(*x, 7.0, *cw, 27.0, Color::rgba(accent.r, accent.g, accent.b, if hover || open { 90 } else { 55 }));
-            g.stroke_rect(*x, 7.0, *cw, 27.0, 13.5, Color::rgba(accent.r, accent.g, accent.b, 150), 1.0);
-            g.text(x + cw / 2.0, 20.5, label, 12.0, W_SEMI, white, Align::Center);
+            g.fill_pill(*x, cy, *cw, 27.0, Color::rgba(accent.r, accent.g, accent.b, if hover || open { 90 } else { 55 }));
+            g.stroke_rect(*x, cy, *cw, 27.0, 13.5, Color::rgba(accent.r, accent.g, accent.b, 150), 1.0);
+            g.text(x + cw / 2.0, cy + 13.5, label, 12.0, W_SEMI, white, Align::Center);
         } else {
-            g.fill_pill(*x, 7.0, *cw, 27.0, Color::black(95));
-            g.stroke_rect(*x, 7.0, *cw, 27.0, 13.5, white_a(26), 1.0);
-            g.text(x + cw / 2.0, 20.5, label, 12.0, W_REG, Color::rgba(235, 238, 245, 225), Align::Center);
+            g.fill_pill(*x, cy, *cw, 27.0, Color::black(95));
+            g.stroke_rect(*x, cy, *cw, 27.0, 13.5, white_a(26), 1.0);
+            g.text(x + cw / 2.0, cy + 13.5, label, 12.0, W_REG, Color::rgba(235, 238, 245, 225), Align::Center);
         }
     }
 
