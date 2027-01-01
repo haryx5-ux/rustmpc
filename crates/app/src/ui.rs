@@ -2714,7 +2714,7 @@ pub fn home_visible_entries(view: &HomeView, _w: f32, _h: f32) -> Vec<usize> {
 }
 
 fn home_panel(g: &mut Gfx, r: (f32, f32, f32, f32), title: &str) {
-    glass_box(g, r.0, r.1, r.2, r.3, 18.0, 0.82);
+    glass_box(g, r.0, r.1, r.2, r.3, 18.0, 0.55);
     g.text(r.0 + 18.0, r.1 + 26.0, title, 16.5, W_SEMI, PANEL_TEXT, Align::Left);
 }
 
@@ -2726,7 +2726,16 @@ fn home_soon_badge(g: &mut Gfx, x: f32, y: f32) {
 
 pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     let accent = accent();
-    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
+    // Player-theme background: deep slate + soft accent glows (no bitmap,
+    // so no extra memory; panels above are translucent glass).
+    g.fill_rect(0.0, 0.0, w, h, Color::rgb(10, 13, 20), 0.0);
+    for (gx, gy, gr) in [(w * 0.5, h * 0.28, w * 0.42), (w * 0.12, h * 0.95, w * 0.3), (w * 0.92, h * 0.08, w * 0.26)] {
+        for i in (0..12).rev() {
+            let r = gr * (0.25 + i as f32 / 12.0);
+            let a = (5.0 * (1.0 - i as f32 / 13.0)).max(1.0) as u8;
+            g.fill_circle(gx, gy, r, Color::rgba(accent.r, accent.g, accent.b, a));
+        }
+    }
     let a = home_areas(w, h);
     let hits = home_layout(view, w, h);
     let rect_of = |hit: HomeHit| hits.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
@@ -2782,7 +2791,7 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     }
 
     // 2. Hero: logo + four buttons (mockup center)
-    glass_box(g, a[1].0, a[1].1, a[1].2, a[1].3, 18.0, 0.82);
+    glass_box(g, a[1].0, a[1].1, a[1].2, a[1].3, 18.0, 0.45);
     let (cx, top) = (a[1].0 + a[1].2 / 2.0, a[1].1);
     draw_logo(g, cx, top + 62.0, 84.0);
     g.text(cx, top + 128.0, "RustMPC", 30.0, W_SEMI, PANEL_TEXT, Align::Center);
