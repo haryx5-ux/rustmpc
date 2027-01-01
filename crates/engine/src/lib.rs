@@ -26,6 +26,39 @@ struct MpvEventEndFile {
     playlist_insert_num_entries: c_int,
 }
 
+/// mpv_node (client.h): union of string/flag/int64/double/list/bytearray.
+#[repr(C)]
+struct MpvNode {
+    u: MpvNodeUnion,
+    format: c_int,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+union MpvNodeUnion {
+    string: *mut c_char,
+    flag: c_int,
+    int64: i64,
+    double_: f64,
+    list: *mut MpvNodeList,
+    ba: *mut MpvByteArray,
+}
+#[repr(C)]
+struct MpvNodeList {
+    num: c_int,
+    values: *mut MpvNode,
+    keys: *mut *mut c_char,
+}
+#[repr(C)]
+struct MpvByteArray {
+    data: *mut c_void,
+    size: usize,
+}
+const MPV_FORMAT_STRING: c_int = 1;
+const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_NODE_ARRAY: c_int = 7;
+const MPV_FORMAT_NODE_MAP: c_int = 8;
+const MPV_FORMAT_BYTE_ARRAY: c_int = 9;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
@@ -41,6 +74,8 @@ struct Api {
     set_option: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     initialize: unsafe extern "C" fn(MpvHandle) -> c_int,
     command: unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int,
+    command_node: unsafe extern "C" fn(MpvHandle, *mut MpvNode, *mut MpvNode) -> c_int,
+    free_node: unsafe extern "C" fn(*mut MpvNode),
     set_property: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     get_property_string: unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char,
     free: unsafe extern "C" fn(*mut c_void),
@@ -70,6 +105,8 @@ impl Api {
                 set_option: sym!("mpv_set_option_string"),
                 initialize: sym!("mpv_initialize"),
                 command: sym!("mpv_command"),
+                command_node: sym!("mpv_command_node"),
+                free_node: sym!("mpv_free_node_contents"),
                 set_property: sym!("mpv_set_property_string"),
                 get_property_string: sym!("mpv_get_property_string"),
                 free: sym!("mpv_free"),
@@ -378,6 +415,71 @@ impl Player {
     }
     pub fn screenshot(&self) {
         self.cmd(&["screenshot"]);
+    }
+
+    /// Current video frame as tightly-packed BGRA pixels (w, h, pixels).
+    pub fn screenshot_raw(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let cmd = CString::new("screenshot-raw").unwrap();
+        let flag = CString::new("video").unwrap();
+        let mut values = [
+            MpvNode { u: MpvNodeUnion { string: cmd.as_ptr() as *mut c_char }, format: MPV_FORMAT_STRING },
+            MpvNode { u: MpvNodeUnion { string: flag.as_ptr() as *mut c_char }, format: MPV_FORMAT_STRING },
+        ];
+        let mut list = MpvNodeList { num: 2, values: values.as_mut_ptr(), keys: std::ptr::null_mut() };
+        let mut arg = MpvNode { u: MpvNodeUnion { list: &mut list }, format: MPV_FORMAT_NODE_ARRAY };
+        let mut result = MpvNode { u: MpvNodeUnion { int64: 0 }, format: 0 };
+        let rc = unsafe { (self.api.command_node)(self.handle, &mut arg, &mut result) };
+        if rc < 0 || result.format != MPV_FORMAT_NODE_MAP {
+            unsafe { (self.api.free_node)(&mut result) };
+            return None;
+        }
+        let mut out = None;
+        unsafe {
+            let map = &*result.u.list;
+            let (mut w, mut h, mut stride) = (0i64, 0i64, 0i64);
+            let mut fmt = String::new();
+            let mut data: Option<(*const u8, usize)> = None;
+            for i in 0..map.num as isize {
+                let key = std::ffi::CStr::from_ptr(*map.keys.offset(i)).to_string_lossy();
+                let val = &*map.values.offset(i);
+                match key.as_ref() {
+                    "w" if val.format == MPV_FORMAT_INT64 => w = val.u.int64,
+                    "h" if val.format == MPV_FORMAT_INT64 => h = val.u.int64,
+                    "stride" if val.format == MPV_FORMAT_INT64 => stride = val.u.int64,
+                    "format" if val.format == MPV_FORMAT_STRING => {
+                        fmt = std::ffi::CStr::from_ptr(val.u.string).to_string_lossy().into_owned()
+                    }
+                    "data" if val.format == MPV_FORMAT_BYTE_ARRAY => {
+                        let ba = &*val.u.ba;
+                        data = Some((ba.data as *const u8, ba.size));
+                    }
+                    _ => {}
+                }
+            }
+            if w > 0 && h > 0 && stride >= w * 4 {
+                if let Some((ptr, size)) = data {
+                    if size >= (stride * h) as usize && matches!(fmt.as_str(), "bgr0" | "bgra" | "rgb0" | "rgba") {
+                        let swap = fmt.starts_with('r');
+                        let mut px = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h {
+                            let row = std::slice::from_raw_parts(ptr.offset((y * stride) as isize), (w * 4) as usize);
+                            if swap {
+                                for c in row.chunks_exact(4) {
+                                    px.extend_from_slice(&[c[2], c[1], c[0], 255]);
+                                }
+                            } else {
+                                for c in row.chunks_exact(4) {
+                                    px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                                }
+                            }
+                        }
+                        out = Some((w as u32, h as u32, px));
+                    }
+                }
+            }
+            (self.api.free_node)(&mut result);
+        }
+        out
     }
 
     pub fn media_info(&self) -> MediaInfo {

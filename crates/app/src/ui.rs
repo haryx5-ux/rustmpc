@@ -2318,6 +2318,14 @@ pub fn popup_hit(model: &PopupModel, content_h: f32, scroll: f32, lx: f32, ly: f
     None
 }
 
+/// Seek-preview card on the second popup surface: frame + time label.
+pub fn draw_seek_preview(g: &mut Gfx, w: f32, h: f32, pw: u32, ph: u32, pixels: &[u8], secs: f64) {
+    tip_frame(g, 0.0, 0.0, w, h, 1.0);
+    let img_h = (h - 30.0).max(10.0);
+    g.draw_thumb(0x5eed_0000 ^ (secs * 10.0) as u64, pixels, pw, ph, 6.0, 6.0, w - 12.0, img_h - 6.0);
+    g.text(w / 2.0, h - 15.0, &fmt_time(secs), 12.5, W_SEMI, TIP_TEXT, Align::Center);
+}
+
 pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f32, scroll: f32) {
     let accent = accent();
     // Glossy glass panel (home landing theme) for menus / context menus / panels.

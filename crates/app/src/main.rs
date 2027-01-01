@@ -7,6 +7,7 @@ mod lyrics;
 mod overlay;
 mod playlist;
 mod playlists;
+mod preview;
 mod settings;
 mod subs;
 mod ui;
@@ -117,6 +118,13 @@ pub struct App {
     drag: Option<Drag>,
     drag_frac: Option<f32>,
     hover_seek: Option<f32>,
+    // Seek preview (0.4.11): worker channels + latest frame.
+    preview_tx: Option<Sender<preview::PreviewReq>>,
+    preview_rx: Option<Receiver<preview::PreviewFrame>>,
+    preview_frame: Option<preview::PreviewFrame>,
+    preview_req_at: Instant,
+    preview_req_secs: f64,
+    preview_wnd: HWND,
     hover_since: Instant,
     tip_shown: bool,
     hover_cursor: u8,
@@ -3893,6 +3901,34 @@ impl App {
                 }
             }
             self.pl_menu_view = new_menu_view;
+
+            // Seek preview card above the seek bar (second surface,
+            // only when the playlist context menu is not using it).
+            let frac = self.drag_frac.or(if self.hover == Some(Control::Seek) { self.hover_seek } else { None });
+            let mut preview_painted = false;
+            if self.pl_menu.is_none() {
+                if let (Some(f), Some(frame)) = (frac, self.preview_frame.as_ref()) {
+                    let cur = self.current_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                    if cur.as_deref() == Some(frame.path.as_str()) && !snap.idle && !snap.music {
+                        let ww = 248.0f32;
+                        let img_h = (232.0 * frame.h as f32 / frame.w.max(1) as f32).clamp(60.0, 240.0);
+                        let wh = img_h + 42.0;
+                        let cx = 16.0 + (w_log - 32.0) * f;
+                        let x_log = (cx - ww / 2.0).clamp(8.0, (w_log - ww - 8.0).max(8.0));
+                        let y_log = (ch_log - ui::BOTTOM_H - wh - 6.0).max(8.0);
+                        let px = origin.x + (x_log * scale).round() as i32;
+                        let py = origin.y + (y_log * scale).round() as i32;
+                        let (pw, ph, pixels, secs) = (frame.w, frame.h, frame.pixels.clone(), frame.secs);
+                        overlay.paint_popup2(px, py, ww, wh, scale, |g, w, h| {
+                            ui::draw_seek_preview(g, w, h, pw, ph, &pixels, secs);
+                        });
+                        preview_painted = true;
+                    }
+                }
+            }
+            if self.pl_menu.is_none() && !preview_painted {
+                unsafe { ShowWindow(self.popup2_wnd, SW_HIDE) };
+            }
         }
     }
 
@@ -4626,8 +4662,60 @@ impl App {
 
     // ── 100 ms timer ──────────────────────────────────────────────────────
 
+    /// Seek preview: poll worker frames, request the hovered frame
+    /// (debounced, video only). Worker + hidden window spawn lazily
+    /// on first hover so idle cost stays zero.
+    fn preview_poll(&mut self) {
+        if let Some(rx) = &self.preview_rx {
+            let mut got = false;
+            while let Ok(frame) = rx.try_recv() {
+                self.preview_frame = Some(frame);
+                got = true;
+            }
+            if got {
+                self.needs_repaint = true;
+            }
+        }
+        let frac = self.drag_frac.or(if self.hover == Some(Control::Seek) { self.hover_seek } else { None });
+        let Some(f) = frac else { return };
+        if self.idle || self.is_music() || self.info.duration <= 0.0 {
+            return;
+        }
+        let Some(path) = self.current_path.clone() else { return };
+        let secs = f as f64 * self.info.duration;
+        let fresh = self.preview_frame.as_ref().map(|fr| fr.path == path.to_string_lossy() && (fr.secs - secs).abs() < 1.0).unwrap_or(false);
+        if fresh || (secs - self.preview_req_secs).abs() < 0.5 {
+            return;
+        }
+        if self.preview_req_at.elapsed().as_millis() < 120 {
+            return;
+        }
+        if self.preview_tx.is_none() {
+            if self.preview_wnd.is_null() {
+                let class = wide("STATIC");
+                let title = wide("");
+                self.preview_wnd = unsafe {
+                    CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, -400, -400, 320, 180, self.main_wnd, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                };
+                if self.preview_wnd.is_null() {
+                    return;
+                }
+            }
+            let libmpv = settings::find_libmpv(&self.settings);
+            let (tx, rx) = preview::spawn(libmpv, self.preview_wnd as isize);
+            self.preview_tx = Some(tx);
+            self.preview_rx = Some(rx);
+        }
+        self.preview_req_at = Instant::now();
+        self.preview_req_secs = secs;
+        if let Some(tx) = &self.preview_tx {
+            let _ = tx.send(preview::PreviewReq { path: path.to_string_lossy().into_owned(), secs });
+        }
+    }
+
     fn tick(&mut self) {
         self.tick_count += 1;
+        self.preview_poll();
         self.lib_poll();
         self.poll_subs();
         self.maybe_auto_subs();
@@ -5747,6 +5835,12 @@ fn main() {
             drag: None,
             drag_frac: None,
             hover_seek: None,
+            preview_tx: None,
+            preview_rx: None,
+            preview_frame: None,
+            preview_req_at: Instant::now(),
+            preview_req_secs: -1.0,
+            preview_wnd: std::ptr::null_mut(),
             hover_since: Instant::now(),
             tip_shown: false,
             hover_cursor: 0,

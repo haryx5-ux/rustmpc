@@ -1,0 +1,85 @@
+//! Seek-preview frames: a second, muted, paused libmpv instance in a
+//! hidden offscreen window decodes the exact frame at the hovered
+//! seek position. Requests are debounced by the caller; the worker
+//! keeps only the newest queued request.
+
+use rustmpc_engine::{HwMode, Player};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct PreviewReq {
+    pub path: String,
+    pub secs: f64,
+}
+
+pub struct PreviewFrame {
+    pub path: String,
+    pub secs: f64,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Arc<Vec<u8>>, // BGRA, tightly packed
+}
+
+pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<PreviewFrame>) {
+    let (tx, rx) = channel::<PreviewReq>();
+    let (out_tx, out_rx) = channel::<PreviewFrame>();
+    std::thread::spawn(move || {
+        let mut player: Option<Player> = None;
+        let mut loaded: Option<String> = None;
+        while let Ok(mut req) = rx.recv() {
+            // Keep only the newest request.
+            while let Ok(newer) = rx.try_recv() {
+                req = newer;
+            }
+            if player.is_none() {
+                match Player::new(&libmpv_path, wid, HwMode::Software) {
+                    Ok(p) => {
+                        p.set_mute(true);
+                        p.set_prop("pause", "yes");
+                        p.set_prop("vf", "scale=320:-2");
+                        p.set_prop("demuxer-max-bytes", "8MiB");
+                        p.set_prop("demuxer-max-back-bytes", "4MiB");
+                        player = Some(p);
+                    }
+                    Err(_) => return,
+                }
+            }
+            let p = player.as_mut().unwrap();
+            if loaded.as_deref() != Some(req.path.as_str()) {
+                let start = format!("start={:.3}", req.secs.max(0.0));
+                p.cmd(&["loadfile", &req.path, "replace", "-1", &start]);
+                loaded = Some(req.path.clone());
+                // Wait for the first frame to land.
+                for _ in 0..40 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if p.prop_f64("duration") > 0.0 && p.screenshot_raw().is_some() {
+                        break;
+                    }
+                }
+            } else {
+                p.seek_keyframe(req.secs.max(0.0));
+                std::thread::sleep(Duration::from_millis(90));
+            }
+            // The frame after a seek can lag a tick; retry briefly.
+            let mut frame = None;
+            for _ in 0..6 {
+                frame = p.screenshot_raw();
+                if frame.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if let Some((w, h, pixels)) = frame {
+                let _ = out_tx.send(PreviewFrame {
+                    path: req.path,
+                    secs: req.secs,
+                    w,
+                    h,
+                    pixels: Arc::new(pixels),
+                });
+            }
+        }
+    });
+    (tx, out_rx)
+}
