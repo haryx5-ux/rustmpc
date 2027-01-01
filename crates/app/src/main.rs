@@ -79,6 +79,9 @@ pub struct App {
     repeat_mode: u8,
     playlist_path: Option<PathBuf>,
     menu_pos: (f32, f32),
+    /// When a Panel/SubDownload was opened from the right-click menu,
+    /// it opens at the menu position instead of the right edge.
+    panel_anchor: Option<(f32, f32)>,
     eof_handled: bool,
     /// EOF signals count only after the current file's FileLoaded:
     /// eof-reached stays true from the previous file during loadfile,
@@ -1012,6 +1015,8 @@ impl App {
 
     fn toggle_popup(&mut self, p: Popup) {
         self.close_pl_menu();
+        // Bottom-bar/keyboard opens keep the classic right-edge panel.
+        self.panel_anchor = None;
         if self.popup == Some(p) {
             self.close_popup();
         } else {
@@ -3271,6 +3276,10 @@ impl App {
             _ => return,
         };
         if let Action::OpenPanel(p) = &action {
+            // Open where the menu was, not at the right edge.
+            if matches!(self.popup, Some(Popup::Menu) | Some(Popup::SubMenu(_))) {
+                self.panel_anchor = Some(self.menu_pos);
+            }
             self.popup = Some(Popup::Panel(*p));
             self.scroll = 0.0;
             if matches!(self.hover, Some(Control::PopupRow(_))) {
@@ -3799,7 +3808,13 @@ impl App {
                 let ww = model.width + 2.0 * ui::PAD;
                 let avail = match popup {
                     Popup::Menu | Popup::SubMenu(_) => (ch_log - 16.0).max(80.0),
-                    Popup::Panel(_) | Popup::SubDownload => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
+                    Popup::Panel(_) | Popup::SubDownload => {
+                        if self.panel_anchor.is_some() {
+                            (ch_log - 16.0).max(80.0)
+                        } else {
+                            (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0)
+                        }
+                    }
                     Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => (ch_log - 16.0).max(120.0), // handled above
@@ -3808,14 +3823,21 @@ impl App {
                 let wh = content_h + 2.0 * ui::PAD;
                 let x_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
-                    Popup::Panel(_) | Popup::SubDownload | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
+                    Popup::Panel(_) | Popup::SubDownload => match self.panel_anchor {
+                        Some((ax, _)) => ax.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
+                        None => (w_log - 12.0 - ww).max(8.0),
+                    },
+                    Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => 12.0,
                 };
                 let y_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Playlist | Popup::PlaylistProps => 42.0,
-                    Popup::Panel(_) | Popup::SubDownload => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
+                    Popup::Panel(_) | Popup::SubDownload => match self.panel_anchor {
+                        Some((_, ay)) => ay.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
+                        None => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
+                    },
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => 42.0,
                 };
@@ -5695,6 +5717,7 @@ fn main() {
             repeat_mode: 0,
             playlist_path: None,
             menu_pos: (8.0, 42.0),
+            panel_anchor: None,
             eof_handled: false,
             eof_armed: false,
         overlay_state: -1,
