@@ -1,8 +1,8 @@
 1 ICON "rustmpc.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,4,6,0
-PRODUCTVERSION 0,4,6,0
+FILEVERSION 0,4,7,0
+PRODUCTVERSION 0,4,7,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,11 +15,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "RustMPC"
             VALUE "FileDescription", "RustMPC - sleek media player, MPC-class efficiency"
-            VALUE "FileVersion", "0.4.6"
+            VALUE "FileVersion", "0.4.7"
             VALUE "InternalName", "RustMPC"
             VALUE "OriginalFilename", "RustMPC.exe"
             VALUE "ProductName", "RustMPC"
-            VALUE "ProductVersion", "0.4.6"
+            VALUE "ProductVersion", "0.4.7"
         END
     END
     BLOCK "VarFileInfo"

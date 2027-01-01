@@ -75,6 +75,12 @@ download it beside the video as `<name>.<lang>.srt` and select it.
   `subs_langs` is your language priority order (comma-separated ISO
   codes). The Settings panel shows whether a key is set.
 
+**Auto-download on play** (Settings toggle, on by default): when a
+movie/episode starts and no subtitle in your first language is embedded
+or beside the file, RustMPC searches in the background, downloads the
+best match and activates it — progress shows in the status pill above
+the info chips. Turn it off in Settings, or set `subs_auto=no`.
+
 ## Download
 
 Grab `rustmpc-<version>-x64.zip` from Releases, unzip anywhere, run
@@ -99,15 +105,14 @@ SHA-256, and packages the zip.
 
 ## Roadmap
 
-- Auto-download subtitles on play (opt-in)
 - YouTube/online links and picture viewer (later phases)
 
 ## Privacy
 
 RustMPC has no telemetry, no accounts, no self-update. The only network
-requests it ever makes are subtitle searches/downloads you explicitly
-start (D key), sent to SubDL (with your own API key) and SubtitleCat;
-they contain the video's file name / title and year, nothing else.
+requests it ever makes are subtitle searches/downloads (manual, or
+auto-download on play if enabled), sent to SubDL (your own API key)
+and SubtitleCat; they contain the file name / title and year only.
 Everything else stays on your machine. Removing it: delete the
 folder; run `rustmpc.exe --uninstall` first to remove the "Open with"
 registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete

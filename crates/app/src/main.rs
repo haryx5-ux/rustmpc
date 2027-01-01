@@ -200,6 +200,10 @@ pub struct App {
     /// selected-track confirmation before the panel closes.
     sub_pending_lang: Option<String>,
     sub_active_tries: u8,
+    /// Scheduled auto-download check after FileLoaded.
+    sub_auto_at: Option<Instant>,
+    /// Paths already auto-searched this session (no repeat searches).
+    sub_auto_done: std::collections::HashSet<PathBuf>,
 }
 
 enum SubEvent {
@@ -236,7 +240,7 @@ impl App {
         if langs.is_empty() { vec!["en".into(), "id".into()] } else { langs }
     }
 
-    fn start_sub_search(&mut self, auto_pick: bool) {
+    fn start_sub_search(&mut self, auto_pick: bool, open_panel: bool) {
         let Some(path) = self.current_path.clone() else {
             self.toast("No video playing".into());
             return;
@@ -247,8 +251,10 @@ impl App {
         self.sub_rows.clear();
         self.sub_status = "Searching SubDL + SubtitleCat\u{2026}".into();
         self.set_sub_notice("Searching subtitles\u{2026}".into(), 0);
-        self.popup = Some(Popup::SubDownload);
-        self.scroll = 0.0;
+        if open_panel {
+            self.popup = Some(Popup::SubDownload);
+            self.scroll = 0.0;
+        }
         let (tx, rx) = channel();
         self.sub_rx = Some(rx);
         let langs = self.sub_langs();
@@ -259,6 +265,59 @@ impl App {
         self.show_controls();
         self.needs_repaint = true;
         self.flush();
+    }
+
+    /// True when a subtitle in the first preferred language already
+    /// exists (embedded track or external file beside the video).
+    fn has_preferred_sub(&self, path: &std::path::Path) -> bool {
+        let first = self.sub_langs().into_iter().next().unwrap_or_else(|| "en".into());
+        let lang_match = |lang: &str| {
+            let l = lang.to_ascii_lowercase();
+            l == first || l.starts_with(&first) || (first == "en" && (l == "eng" || l.contains("english")))
+        };
+        if self.info.tracks.iter().any(|t| t.kind == "sub" && lang_match(&t.lang)) {
+            return true;
+        }
+        if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+            if let Some(dir) = path.parent() {
+                for ext in ["srt", "ass", "ssa", "vtt"] {
+                    if dir.join(format!("{stem}.{ext}")).exists()
+                        || dir.join(format!("{stem}.{first}.{ext}")).exists()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Auto-download on play: scheduled shortly after FileLoaded so
+    /// track info has settled. Background only, no panel.
+    fn maybe_auto_subs(&mut self) {
+        let Some(at) = self.sub_auto_at else { return };
+        if at.elapsed() < std::time::Duration::from_millis(1500) {
+            return;
+        }
+        self.sub_auto_at = None;
+        if !self.settings.subs_auto || self.idle || self.sub_rx.is_some() {
+            return;
+        }
+        let Some(path) = self.current_path.clone() else { return };
+        if library::is_audio(&path) || self.sub_auto_done.contains(&path) {
+            return;
+        }
+        // Only search names that look like a movie/episode release.
+        let q = subs::parse_filename(&path);
+        if q.year.is_none() && q.episode.is_none() {
+            return;
+        }
+        self.info = self.player().media_info();
+        if self.has_preferred_sub(&path) {
+            return;
+        }
+        self.sub_auto_done.insert(path);
+        self.start_sub_search(true, false);
     }
 
     fn pick_sub(&mut self, i: usize) {
@@ -888,7 +947,27 @@ impl App {
                 self.go_idle();
             }
             Action::ToggleLibrary => self.toggle_library(),
-            Action::DownloadSubs => self.start_sub_search(false),
+            Action::DownloadSubs => self.start_sub_search(false, true),
+            Action::ToggleSubsAuto => {
+                self.settings.subs_auto = !self.settings.subs_auto;
+                self.settings.save();
+                self.toast(if self.settings.subs_auto {
+                    "Auto-download subtitles on".into()
+                } else {
+                    "Auto-download subtitles off".into()
+                });
+            }
+            Action::CycleSubsLangs => {
+                let next = match self.settings.subs_langs.trim() {
+                    "en,id" => "id,en",
+                    "id,en" => "en",
+                    "en" => "id",
+                    _ => "en,id",
+                };
+                self.settings.subs_langs = next.into();
+                self.settings.save();
+                self.toast(format!("Subtitle languages: {next}"));
+            }
             Action::PickSub(i) => self.pick_sub(i),
             Action::Prev => self.prev(),
             Action::Next => self.next(),
@@ -3081,6 +3160,8 @@ impl App {
                         | Action::BackToMenu
                         | Action::OpenPanel(_)
                         | Action::CycleScrollSeek
+                        | Action::ToggleSubsAuto
+                        | Action::CycleSubsLangs
                 ));
         if !keep_open {
             self.close_popup();
@@ -3348,6 +3429,7 @@ impl App {
                 sub_rows: &self.sub_rows,
                 sub_key_set: !self.settings.subdl_api_key.trim().is_empty(),
                 sub_langs_label: &self.settings.subs_langs,
+                subs_auto: self.settings.subs_auto,
                 sub_notice: self.sub_notice.as_ref().map(|(label, kind, at)| {
                     (label.as_str(), *kind, (at.elapsed().as_secs_f32() % 1.0))
                 }),
@@ -3668,7 +3750,7 @@ impl App {
             "decoder" => self.toggle_popup(Popup::Panel(Panel::Decoder)),
             "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
             "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
-            "subdownload" => self.start_sub_search(false),
+            "subdownload" => self.start_sub_search(false, true),
             "chapters" => self.toggle_popup(Popup::Panel(Panel::Chapters)),
             "settings" => self.toggle_popup(Popup::Panel(Panel::Settings)),
             "osd" => self.volume_osd(),
@@ -4377,6 +4459,7 @@ impl App {
         self.tick_count += 1;
         self.lib_poll();
         self.poll_subs();
+        self.maybe_auto_subs();
         self.music_request_cover();
         if self.tick_count % 50 == 0 && !self.idle && !self.player().paused() {
             self.save_resume();
@@ -4417,6 +4500,9 @@ impl App {
                         }
                     }
                     self.info = self.player().media_info();
+                    if self.settings.subs_auto {
+                        self.sub_auto_at = Some(Instant::now());
+                    }
                     if !self.settings.subtitles_on {
                         self.player().select_sub(None);
                         self.info = self.player().media_info();
@@ -5565,6 +5651,8 @@ fn main() {
         sub_notice: None,
         sub_pending_lang: None,
         sub_active_tries: 0,
+        sub_auto_at: None,
+        sub_auto_done: std::collections::HashSet::new(),
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
@@ -5602,7 +5690,7 @@ fn main() {
             app.toggle_mini();
         }
         if cli.fetch_subs && !cli.files.is_empty() {
-            app.start_sub_search(true);
+            app.start_sub_search(true, true);
         }
         app.lib_refresh_view();
         SetTimer(main_wnd, 1, 100, std::ptr::null_mut());

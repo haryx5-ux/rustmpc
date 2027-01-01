@@ -78,6 +78,8 @@ pub enum Action {
     ToggleLibrary,
     DownloadSubs,
     PickSub(usize),
+    ToggleSubsAuto,
+    CycleSubsLangs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -289,6 +291,7 @@ pub struct Snapshot<'a> {
     pub sub_rows: &'a [(String, String)],
     pub sub_key_set: bool,
     pub sub_langs_label: &'a str,
+    pub subs_auto: bool,
     /// (label, kind 0=busy 1=ok 2=error, pulse phase 0..1)
     pub sub_notice: Option<(&'a str, u8, f32)>,
     pub popup: Option<Popup>,
@@ -1774,7 +1777,18 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             } else {
                 "SubDL API key: not set (settings.txt: subdl_api_key=)".into()
             }));
-            rows.push(RowKind::Info(format!("Languages: {}", snap.sub_langs_label)));
+            rows.push(item(
+                "Auto-download on play",
+                if snap.subs_auto { "On" } else { "Off" },
+                snap.subs_auto,
+                Action::ToggleSubsAuto,
+            ));
+            rows.push(item(
+                "Language order",
+                snap.sub_langs_label,
+                false,
+                Action::CycleSubsLangs,
+            ));
             rows.push(RowKind::Sep);
             rows.push(RowKind::Label("Media".into()));
             rows.push(RowKind::Info(format!(
