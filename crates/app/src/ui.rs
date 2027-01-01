@@ -1159,7 +1159,7 @@ pub fn draw_top(g: &mut Gfx, snap: &Snapshot) {
     g.glow_text(TITLE_X, TITLE_Y, &elided, 14.5, W_SEMI, white, 1.0);
     g.pop_clip();
 
-    // Window buttons.
+    // Window buttons: glossy glass tiles (min / max / close).
     if !snap.fullscreen {
         let bx0 = w - WIN_BTN_W * 3.0;
         for k in 0..3 {
@@ -1172,16 +1172,43 @@ pub fn draw_top(g: &mut Gfx, snap: &Snapshot) {
             let c = (x + WIN_BTN_W / 2.0, WIN_BTN_H / 2.0);
             let hov = snap.hover == Some(ctl);
             let press = snap.pressed == Some(ctl) && hov;
-            if hov || press {
-                let fill = if k == 2 {
-                    Color::rgb(232, 17, 35).mul(if press { 0.72 } else { 1.0 })
+            // Rounded glass tile inside the hit cell.
+            let (tw, th, r) = (34.0f32, 26.0f32, 9.0f32);
+            let tx = c.0 - tw / 2.0;
+            let ty = 4.0 + (WIN_BTN_H - 8.0 - th) / 2.0;
+            if k == 2 {
+                if hov || press {
+                    let (c1, c2) = if press {
+                        (Color::rgb(196, 44, 60), Color::rgb(156, 26, 44))
+                    } else {
+                        (Color::rgb(255, 98, 106), Color::rgb(222, 40, 66))
+                    };
+                    shadow(g, tx, ty, tw, th, r, 0.5);
+                    g.fill_grad(tx, ty, tw, th, r, c1, c2, true);
+                    g.fill_grad(tx + 2.0, ty + 1.0, tw - 4.0, th * 0.46, r - 1.0, white_a(if press { 28 } else { 76 }), white_a(0), true);
+                    g.stroke_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, r - 0.5, Color::rgba(255, 208, 212, if press { 110 } else { 176 }), 1.0);
                 } else {
-                    white_a(if press { 38 } else { 22 })
+                    g.fill_grad(tx, ty, tw, th, r, white_a(18), white_a(7), true);
+                    g.stroke_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, r - 0.5, white_a(34), 1.0);
+                    g.fill_rect(tx + r * 0.8, ty + 1.0, tw - r * 1.6, 1.0, white_a(26), 0.5);
+                }
+            } else if hov || press {
+                let (c1, c2) = if press {
+                    (Color::rgb(72, 112, 228), Color::rgb(96, 66, 216))
+                } else {
+                    (Color::rgb(92, 132, 252), Color::rgb(120, 84, 246))
                 };
-                g.fill_rect(x, 0.0, WIN_BTN_W, WIN_BTN_H, fill, 0.0);
+                shadow(g, tx, ty, tw, th, r, 0.5);
+                g.fill_grad(tx, ty, tw, th, r, c1, c2, true);
+                g.fill_grad(tx + 2.0, ty + 1.0, tw - 4.0, th * 0.46, r - 1.0, white_a(if press { 34 } else { 72 }), white_a(0), true);
+                g.stroke_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, r - 0.5, Color::rgba(198, 210, 255, if press { 120 } else { 184 }), 1.0);
+            } else {
+                g.fill_grad(tx, ty, tw, th, r, white_a(16), white_a(6), true);
+                g.stroke_rect(tx + 0.5, ty + 0.5, tw - 1.0, th - 1.0, r - 0.5, white_a(30), 1.0);
+                g.fill_rect(tx + r * 0.8, ty + 1.0, tw - r * 1.6, 1.0, white_a(24), 0.5);
             }
-            let sc = white.mul(if press { 0.85 } else { 1.0 });
-            let sw = 1.1;
+            let sc = white.mul(if press { 0.86 } else { 1.0 });
+            let sw = 1.35;
             match k {
                 0 => g.line(c.0 - 5.0, c.1, c.0 + 5.0, c.1, sc, sw),
                 1 => {
@@ -1204,7 +1231,7 @@ pub fn draw_top(g: &mut Gfx, snap: &Snapshot) {
                 }
                 _ => {
                     g.line(c.0 - 5.0, c.1 - 5.0, c.0 + 5.0, c.1 + 5.0, sc, sw);
-                    g.line(c.0 - 5.0, c.1 + 5.0, c.0 + 5.0, c.1 - 5.0, sc, sw);
+                    g.line(c.0 - 5.0, c.1 + 5.0, c.0 - 5.0 + 10.0, c.1 - 5.0, sc, sw);
                 }
             }
             // Tooltip below the button.
@@ -1932,8 +1959,8 @@ fn pl_dock_footer_label(hit: PlDockHit) -> &'static str {
 /// footer action bar. Uses only the shared dark theme; no other surface
 /// changes. Current item gets the accent treatment; missing files dim.
 pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
-    let accent = accent();
-    glass_box(g, 0.0, 0.0, w, h, 18.0, 0.78);
+    // Glossy glass shell (home landing theme).
+    home_glass(g, 0.0, 0.0, w, h, 18.0, false);
 
     let total = view.items.len();
     let visible = pl_dock_items(view).len();
@@ -1942,18 +1969,21 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
     } else {
         format!("MPC Playlist ({total} items)")
     };
-    // Header row.
+    // Header row: gradient marker + title.
+    g.fill_grad(16.0, PLD_HEAD_H / 2.0 - 8.0, 3.0, 16.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
     let shown = if !view.query.is_empty() && visible != total {
         format!("{title}  ·  {visible} shown")
     } else {
         title
     };
-    g.text(16.0, PLD_HEAD_H / 2.0, &shown, 15.0, W_SEMI, PANEL_TEXT, Align::Left);
-    if view.hover == Some(PlDockHit::More) {
-        g.fill_rect(w - 48.0, 6.0, 36.0, 32.0, white_a(14), 8.0);
+    g.text(27.0, PLD_HEAD_H / 2.0, &shown, 15.0, W_SEMI, HOME_TEXT, Align::Left);
+    let more_hov = view.hover == Some(PlDockHit::More);
+    if more_hov {
+        g.fill_grad(w - 48.0, 6.0, 36.0, 32.0, 9.0, Color::rgba(88, 102, 200, 140), Color::rgba(52, 58, 134, 128), true);
+        g.stroke_rect(w - 47.5, 6.5, 35.0, 31.0, 8.5, Color::rgba(170, 185, 255, 120), 1.0);
     }
     for dx in [-5.0f32, 0.0, 5.0] {
-        g.fill_circle(w - 30.0 + dx, PLD_HEAD_H / 2.0, 1.7, PANEL_DIM);
+        g.fill_circle(w - 30.0 + dx, PLD_HEAD_H / 2.0, 1.7, if more_hov { Color::WHITE } else { HOME_DIM });
     }
     // Sub-line: name + mode, kept quiet like the mockup's status row.
     let mode = match view.repeat_mode {
@@ -1963,51 +1993,82 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
         _ => "",
     };
     if !view.playlist_name.is_empty() {
-        g.text(
-            16.0,
-            PLD_HEAD_H + 6.0,
-            &format!("{} · {total} items{mode}", view.playlist_name),
-            11.5,
-            W_REG,
-            PANEL_DIM,
-            Align::Left,
-        );
+        let tw = g.text_w(&shown, 15.0, W_SEMI);
+        let avail = (w - 56.0) - (27.0 + tw + 10.0);
+        if avail > 40.0 {
+            let sub = g.elide(&format!("{} · {total} items{mode}", view.playlist_name), 11.0, W_REG, avail);
+            g.text(w - 54.0, PLD_HEAD_H / 2.0, &sub, 11.0, W_REG, HOME_DIM, Align::Right);
+        }
     }
 
-    // Search field (visual only; typing is handled by the host).
+    // Search field: glossy inset glass, cyan→violet focus.
     let search = pl_dock_rects(w, h)
         .into_iter()
         .find(|(hit, ..)| *hit == PlDockHit::Search)
         .map(|(_, x, y, rw, rh)| (x, y, rw, rh))
         .unwrap_or((12.0, PLD_HEAD_H + 4.0, (w - 24.0).max(60.0), 32.0));
     let focused = view.search_focus;
-    if focused || view.hover == Some(PlDockHit::Search) {
-        g.stroke_rect(search.0 + 0.5, search.1 + 0.5, search.2 - 1.0, search.3 - 1.0, 8.0, accent, 1.0);
+    let search_hov = view.hover == Some(PlDockHit::Search);
+    if focused || search_hov {
+        g.stroke_rect(
+            search.0 - 1.0,
+            search.1 - 1.0,
+            search.2 + 2.0,
+            search.3 + 2.0,
+            9.0,
+            Color::rgba(120, 134, 255, if focused { 90 } else { 46 }),
+            2.0,
+        );
     }
-    g.fill_rect(search.0, search.1, search.2, search.3, white_a(if focused { 12 } else { 8 }), 8.0);
-    g.stroke_rect(search.0 + 0.5, search.1 + 0.5, search.2 - 1.0, search.3 - 1.0, 8.0, white_a(26), 1.0);
-    // Magnifier.
+    g.fill_grad(
+        search.0,
+        search.1,
+        search.2,
+        search.3,
+        8.0,
+        Color::rgba(22, 26, 54, 222),
+        Color::rgba(13, 15, 34, 232),
+        true,
+    );
+    g.fill_rect(search.0 + 8.0, search.1 + 1.0, (search.2 - 16.0).max(0.0), 1.0, white_a(18), 0.5);
+    g.stroke_rect(
+        search.0 + 0.5,
+        search.1 + 0.5,
+        search.2 - 1.0,
+        search.3 - 1.0,
+        8.0,
+        if focused {
+            Color::rgba(122, 138, 255, 235)
+        } else if search_hov {
+            Color::rgba(150, 165, 255, 120)
+        } else {
+            Color::rgba(150, 165, 255, 58)
+        },
+        1.0,
+    );
+    // Magnifier (ring + handle).
     let (mx, my) = (search.0 + 14.0, search.1 + search.3 / 2.0);
-    g.fill_circle(mx, my, 5.5, Color::rgba(158, 162, 172, 255));
-    g.line(mx + 3.5, my + 3.5, mx + 7.0, my + 7.0, PANEL_DIM, 1.6);
+    let mcol = if focused { HOME_CYAN } else { HOME_DIM };
+    g.polyline(&ellipse_pts(mx - 1.0, my - 1.0, 4.6, 4.6), mcol, 1.5);
+    g.line(mx + 2.6, my + 2.6, mx + 6.2, my + 6.2, mcol, 1.7);
     if view.query.is_empty() {
-        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, "Search", 12.5, W_REG, PANEL_DIM, Align::Left);
+        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, "Search", 12.5, W_REG, HOME_DIM, Align::Left);
     } else {
-        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, &view.query, 12.5, W_REG, PANEL_TEXT, Align::Left);
+        g.text(search.0 + 28.0, search.1 + search.3 / 2.0, &view.query, 12.5, W_REG, HOME_TEXT, Align::Left);
     }
     if focused {
         let tw = g.text_w(&view.query, 12.5, W_REG);
-        g.line(search.0 + 28.0 + tw + 1.0, search.1 + 7.0, search.0 + 28.0 + tw + 1.0, search.1 + search.3 - 7.0, accent, 1.2);
+        g.line(search.0 + 28.0 + tw + 1.0, search.1 + 7.0, search.0 + 28.0 + tw + 1.0, search.1 + search.3 - 7.0, HOME_CYAN, 1.4);
     }
 
     // Items.
     if view.items.is_empty() {
         draw_logo(g, w / 2.0, h / 2.0 - 60.0, 64.0);
-        g.text(w / 2.0, h / 2.0 - 6.0, "Playlist is empty", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
-        g.text(w / 2.0, h / 2.0 + 16.0, "Add files, or drop a .mpcpl / .m3u here.", 12.5, W_REG, PANEL_DIM, Align::Center);
+        g.text(w / 2.0, h / 2.0 - 6.0, "Playlist is empty", 15.0, W_SEMI, HOME_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Add files, or drop a .mpcpl / .m3u here.", 12.5, W_REG, HOME_DIM, Align::Center);
     } else if visible == 0 {
-        g.text(w / 2.0, h / 2.0 - 6.0, "No matches", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
-        g.text(w / 2.0, h / 2.0 + 16.0, "Try a different search.", 12.5, W_REG, PANEL_DIM, Align::Center);
+        g.text(w / 2.0, h / 2.0 - 6.0, "No matches", 15.0, W_SEMI, HOME_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Try a different search.", 12.5, W_REG, HOME_DIM, Align::Center);
     } else {
         g.push_clip(0.0, PLD_LIST_TOP, w, h - PLD_LIST_TOP - PLD_BOTTOM_RESERVE);
         for (hit, x, y0, rw, rh) in pl_dock_row_rects(view, w) {
@@ -2021,17 +2082,39 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
             let marked = view.pl_selected.get(idx).copied().unwrap_or(false);
             let hover = view.hover == Some(hit);
             if current {
-                g.fill_rect(x, y + 1.0, rw, rh - 2.0, Color::rgba(accent.r, accent.g, accent.b, 44), 8.0);
+                g.fill_grad(
+                    x,
+                    y + 1.0,
+                    rw,
+                    rh - 2.0,
+                    9.0,
+                    Color::rgba(96, 118, 250, 152),
+                    Color::rgba(110, 76, 238, 130),
+                    true,
+                );
+                g.fill_rect(x + rw * 0.12, y + 2.0, rw * 0.76, 1.0, white_a(46), 0.5);
+                g.stroke_rect(x + 0.5, y + 1.5, rw - 1.0, rh - 3.0, 8.5, Color::rgba(180, 195, 255, 136), 1.0);
             } else if marked {
-                g.fill_rect(x, y + 1.0, rw, rh - 2.0, white_a(16), 8.0);
+                g.fill_grad(
+                    x,
+                    y + 1.0,
+                    rw,
+                    rh - 2.0,
+                    9.0,
+                    Color::rgba(74, 86, 176, 136),
+                    Color::rgba(42, 48, 114, 124),
+                    true,
+                );
+                g.stroke_rect(x + 0.5, y + 1.5, rw - 1.0, rh - 3.0, 8.5, Color::rgba(165, 180, 255, 96), 1.0);
             } else if hover {
-                g.fill_rect(x, y + 1.0, rw, rh - 2.0, white_a(8), 8.0);
+                g.fill_grad(x, y + 1.0, rw, rh - 2.0, 9.0, Color::rgba(255, 255, 255, 18), Color::rgba(255, 255, 255, 8), true);
+                g.stroke_rect(x + 0.5, y + 1.5, rw - 1.0, rh - 3.0, 8.5, white_a(28), 1.0);
             }
             if current {
-                g.fill_rect(x + 2.0, y + 8.0, 3.0, rh - 16.0, accent, 1.5);
+                g.fill_grad(x + 2.0, y + 8.0, 3.0, rh - 16.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
             }
             let exists = it.exists();
-            let num_col = if current { accent } else { PANEL_DIM };
+            let num_col = if current { HOME_CYAN } else { HOME_DIM };
             g.text(
                 x + 34.0,
                 y + rh / 2.0,
@@ -2048,14 +2131,22 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
             };
             let dw = if dur.is_empty() { 0.0 } else { g.text_w(&dur, 12.5, W_REG) + 12.0 };
             if !dur.is_empty() {
-                g.text(x + rw - 10.0, y + rh / 2.0, &dur, 12.5, W_REG, if current { accent } else { PANEL_DIM }, Align::Right);
+                g.text(
+                    x + rw - 10.0,
+                    y + rh / 2.0,
+                    &dur,
+                    12.5,
+                    W_REG,
+                    if current { Color::rgb(214, 224, 255) } else { HOME_DIM },
+                    Align::Right,
+                );
             }
             let name_col = if !exists {
-                Color::rgb(120, 96, 96)
+                Color::rgb(170, 118, 126)
             } else if current {
                 Color::WHITE
             } else {
-                PANEL_TEXT
+                HOME_TEXT
             };
             let tx = x + 44.0;
             let maxw = (x + rw - 10.0 - dw) - tx;
@@ -2065,10 +2156,10 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
         g.pop_clip();
     }
 
-    // Footer: divider + action bar (footer-local coords, anchored above the
-    // bottom controls strip).
+    // Footer: gradient divider + glossy action buttons (footer-local coords,
+    // anchored above the bottom controls strip).
     let foot_top = h - PLD_BOTTOM_RESERVE;
-    g.line(12.0, foot_top, w - 12.0, foot_top, white_a(22), 1.0);
+    g.fill_grad(12.0, foot_top, w - 24.0, 1.0, 0.0, Color::rgba(150, 165, 255, 64), Color::rgba(150, 165, 255, 8), false);
     for (hit, x, y, rw, rh) in pl_dock_rects(w, h) {
         if !matches!(
             hit,
@@ -2080,15 +2171,19 @@ pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
         let hover = view.hover == Some(hit);
         let empty = matches!(hit, PlDockHit::Remove | PlDockHit::Clear) && view.items.is_empty();
         if hover && !empty {
-            g.fill_rect(x, fy, rw, rh, white_a(14), 9.0);
-            g.stroke_rect(x + 0.5, fy + 0.5, rw - 1.0, rh - 1.0, 8.5, white_a(34), 1.0);
+            g.fill_grad(x, fy, rw, rh, 9.0, Color::rgba(86, 98, 192, 146), Color::rgba(50, 56, 130, 132), true);
+            g.stroke_rect(x + 0.5, fy + 0.5, rw - 1.0, rh - 1.0, 8.5, Color::rgba(170, 185, 255, 116), 1.0);
         }
-        let col = if empty { Color::rgba(158, 162, 172, 110) } else if hover { Color::WHITE } else { PANEL_TEXT };
-        let cy = fy + rh / 2.0;
-        // Icon left, label right after it (cells are narrow; centering
-        // made the label run over the icon).
-        pl_dock_footer_icon(g, hit, x + 12.0, cy, col);
-        g.text(x + 26.0, cy, pl_dock_footer_label(hit), 12.0, if hover { W_SEMI } else { W_REG }, col, Align::Left);
+        let col = if empty {
+            Color::rgba(158, 168, 202, 110)
+        } else if hover {
+            Color::WHITE
+        } else {
+            HOME_TEXT
+        };
+        // Stacked cell: icon on top, label centred below (cells are narrow).
+        pl_dock_footer_icon(g, hit, x + rw / 2.0, fy + 13.0, col);
+        g.text(x + rw / 2.0, fy + 28.0, pl_dock_footer_label(hit), 10.5, if hover { W_SEMI } else { W_REG }, col, Align::Center);
     }
 }
 
@@ -2142,8 +2237,8 @@ pub fn popup_hit(model: &PopupModel, content_h: f32, scroll: f32, lx: f32, ly: f
 
 pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f32, scroll: f32) {
     let accent = accent();
-    let alpha = 1.0;
-    glass_box(g, PAD, PAD, model.width, content_h, 10.0, alpha);
+    // Glossy glass panel (home landing theme) for menus / context menus / panels.
+    home_glass(g, PAD, PAD, model.width, content_h, 12.0, false);
     g.push_clip(PAD + 1.0, PAD + 1.0, model.width - 2.0, content_h - 2.0);
     let x0 = PAD + 8.0;
     let iw = model.width - 16.0;
@@ -2152,25 +2247,36 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
         let h = row.height();
         let cy = y + h / 2.0;
         match row {
-            RowKind::Title(t) => g.text(x0 + 8.0, cy, t, 14.5, W_SEMI, Color::rgb(240, 240, 242), Align::Left),
-            RowKind::Label(t) => g.text(x0 + 10.0, cy, t, 11.5, W_REG, PANEL_DIM, Align::Left),
+            RowKind::Title(t) => {
+                g.fill_grad(x0 + 6.0, cy - 7.0, 3.0, 14.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
+                g.text(x0 + 16.0, cy, t, 14.5, W_SEMI, HOME_TEXT, Align::Left);
+            }
+            RowKind::Label(t) => g.text(x0 + 12.0, cy, t, 11.5, W_REG, HOME_DIM, Align::Left),
             RowKind::Item { text, right, selected, .. } => {
                 let hov = snap.hover == Some(Control::PopupRow(i));
                 let press = snap.pressed == Some(Control::PopupRow(i)) && hov;
                 if hov || press {
-                    g.fill_rect(x0, y + 1.0, iw, h - 2.0, white_a(if press { 13 } else { 6 }), 6.0);
+                    let (c1, c2) = if press {
+                        (Color::rgba(70, 84, 184, 176), Color::rgba(46, 52, 130, 156))
+                    } else {
+                        (Color::rgba(96, 108, 208, 144), Color::rgba(58, 64, 152, 124))
+                    };
+                    g.fill_grad(x0, y + 1.0, iw, h - 2.0, 7.0, c1, c2, true);
+                    g.fill_rect(x0 + 10.0, y + 2.0, (iw - 20.0).max(0.0), 1.0, white_a(if press { 18 } else { 34 }), 0.5);
+                    g.stroke_rect(x0 + 0.5, y + 1.5, iw - 1.0, h - 3.0, 6.5, Color::rgba(172, 186, 255, if press { 84 } else { 126 }), 1.0);
                 }
-                let col = if *selected { accent } else { PANEL_TEXT };
+                let col = if *selected { Color::WHITE } else { HOME_TEXT };
                 let rw = if right.is_empty() { 0.0 } else { g.text_w(right, 11.5, W_REG) + 12.0 };
                 if !right.is_empty() {
-                    g.text(x0 + iw - 10.0, cy, right, 11.5, W_REG, PANEL_DIM, Align::Right);
+                    g.text(x0 + iw - 10.0, cy, right, 11.5, W_REG, if hov { Color::rgb(214, 224, 255) } else { HOME_DIM }, Align::Right);
                 }
                 if *selected {
+                    g.fill_circle(x0 + 11.0, cy, 4.6, Color::rgba(accent.r, accent.g, accent.b, 70));
                     g.fill_circle(x0 + 11.0, cy, 2.6, accent);
                 }
                 let tx = x0 + if *selected { 20.0 } else { 10.0 };
                 let maxw = (x0 + iw - 10.0 - rw) - tx;
-                g.text_elided(tx, cy, maxw.max(20.0), text, 13.0, W_REG, col);
+                g.text_elided(tx, cy, maxw.max(20.0), text, 13.0, if *selected { W_SEMI } else { W_REG }, col);
             }
             RowKind::PlItem(idx) => {
                 let idx = *idx;
@@ -2179,15 +2285,16 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
                     let marked = snap.pl_selected.get(idx).copied().unwrap_or(false);
                     let current = idx == snap.pl_index && !snap.idle;
                     if marked {
-                        g.fill_rect(x0, y + 1.0, iw, h - 2.0, white_a(20), 6.0);
+                        g.fill_grad(x0, y + 1.0, iw, h - 2.0, 7.0, Color::rgba(78, 88, 178, 140), Color::rgba(44, 50, 118, 126), true);
+                        g.stroke_rect(x0 + 0.5, y + 1.5, iw - 1.0, h - 3.0, 6.5, Color::rgba(165, 180, 255, 96), 1.0);
                     } else if hov {
-                        g.fill_rect(x0, y + 1.0, iw, h - 2.0, white_a(6), 6.0);
+                        g.fill_grad(x0, y + 1.0, iw, h - 2.0, 7.0, Color::rgba(255, 255, 255, 20), Color::rgba(255, 255, 255, 8), true);
                     }
                     if current {
-                        g.fill_rect(x0 + 2.0, y + 6.0, 3.0, h - 12.0, accent, 1.5);
+                        g.fill_grad(x0 + 2.0, y + 6.0, 3.0, h - 12.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
                     }
                     let exists = it.exists();
-                    let num_col = if current { accent } else { PANEL_DIM };
+                    let num_col = if current { HOME_CYAN } else { HOME_DIM };
                     g.text(x0 + 30.0, cy, &format!("{}", idx + 1), 11.5, W_REG, num_col, Align::Right);
                     let dur = if snap.pl_show_durations {
                         it.duration_ms.map(|d| fmt_time(d as f64 / 1000.0)).unwrap_or_else(|| "--:--".into())
@@ -2196,14 +2303,14 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
                     };
                     let dw = if dur.is_empty() { 0.0 } else { g.text_w(&dur, 11.5, W_REG) + 12.0 };
                     if !dur.is_empty() {
-                        g.text(x0 + iw - 10.0, cy, &dur, 11.5, W_REG, PANEL_DIM, Align::Right);
+                        g.text(x0 + iw - 10.0, cy, &dur, 11.5, W_REG, HOME_DIM, Align::Right);
                     }
                     let name_col = if !exists {
-                        Color::rgb(120, 96, 96)
+                        Color::rgb(170, 118, 126)
                     } else if current {
-                        accent
+                        Color::WHITE
                     } else {
-                        PANEL_TEXT
+                        HOME_TEXT
                     };
                     let tx = x0 + 40.0;
                     let maxw = (x0 + iw - 10.0 - dw) - tx;
@@ -2211,8 +2318,8 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
                     g.text_elided(tx, cy, maxw.max(20.0), &label, 13.0, if current { W_SEMI } else { W_REG }, name_col);
                 }
             }
-            RowKind::Info(t) => g.text(x0 + 10.0, cy, t, 12.0, W_REG, PANEL_DIM, Align::Left),
-            RowKind::Sep => g.line(x0 + 8.0, cy, x0 + iw - 8.0, cy, Color::rgba(58, 62, 70, 220), 1.0),
+            RowKind::Info(t) => g.text(x0 + 12.0, cy, t, 12.0, W_REG, HOME_DIM, Align::Left),
+            RowKind::Sep => g.fill_grad(x0 + 8.0, cy, iw - 16.0, 1.0, 0.0, Color::rgba(150, 165, 255, 66), Color::rgba(150, 165, 255, 14), false),
         }
         y += h;
     }
@@ -2518,47 +2625,43 @@ pub fn pls_hit(view: &PlsView, w: f32, _h: f32, x: f32, y: f32) -> Option<PlsHit
 }
 
 pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
-    let accent = accent();
-    glass_box(g, 0.0, 0.0, w, h, 18.0, 0.78);
-    g.text(16.0, 32.0, "Playlists", 19.0, W_SEMI, PANEL_TEXT, Align::Left);
+    // Glossy glass shell (home landing theme).
+    home_glass(g, 0.0, 0.0, w, h, 18.0, false);
+    // Title with gradient marker bar + quiet count line.
+    g.fill_grad(16.0, 22.0, 3.0, 18.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
+    g.text(27.0, 32.0, "Playlists", 19.0, W_SEMI, HOME_TEXT, Align::Left);
     let total: usize = view.entries.iter().map(|e| e.items.len()).sum();
     g.text(
-        16.0,
+        27.0,
         52.0,
         &format!("{} playlists  \u{b7}  {} items", view.entries.len(), total),
         11.5,
         W_REG,
-        PANEL_DIM,
+        HOME_DIM,
         Align::Left,
     );
     let rows = pls_rows(view, w);
     let rect_of = |hit: PlsHit| rows.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
     if let Some(r) = rect_of(PlsHit::Close) {
-        if view.hover == Some(PlsHit::Close) {
-            g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
+        let hover = view.hover == Some(PlsHit::Close);
+        if hover {
+            g.fill_grad(r.0, r.1, r.2, r.3, 9.0, Color::rgba(255, 255, 255, 28), Color::rgba(255, 255, 255, 10), true);
+            g.stroke_rect(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0, 8.5, white_a(44), 1.0);
         }
         let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
-        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, PANEL_TEXT, 1.6);
-        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, if hover { Color::WHITE } else { HOME_TEXT }, 1.6);
+        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, if hover { Color::WHITE } else { HOME_TEXT }, 1.6);
     }
     for (hit, label) in [(PlsHit::AddNew, "+  Add playlist"), (PlsHit::ScanFolder, "Scan folder\u{2026}")] {
         if let Some(r) = rect_of(hit) {
-            let hover = view.hover == Some(hit);
-            if hit == PlsHit::AddNew {
-                g.fill_rect(r.0, r.1, r.2, r.3, Color::rgba(accent.r, accent.g, accent.b, if hover { 235 } else { 205 }), 9.0);
-                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.0, W_SEMI, Color::WHITE, Align::Center);
-            } else {
-                g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 24 } else { 14 }), 9.0);
-                g.stroke_rect(r.0, r.1, r.2, r.3, 9.0, white_a(28), 1.0);
-                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 13.0, W_REG, PANEL_TEXT, Align::Center);
-            }
+            draw_home_button(g, r, label, hit == PlsHit::AddNew, view.hover == Some(hit), 13.0);
         }
     }
     if view.entries.is_empty() {
         draw_logo(g, w / 2.0, h / 2.0 - 70.0, 72.0);
-        g.text(w / 2.0, h / 2.0 - 8.0, "No playlists yet", 15.0, W_SEMI, PANEL_TEXT, Align::Center);
-        g.text(w / 2.0, h / 2.0 + 16.0, "Add a playlist, or scan a folder of", 12.5, W_REG, PANEL_DIM, Align::Center);
-        g.text(w / 2.0, h / 2.0 + 36.0, ".mpcpl / .m3u / .m3u8 / .pls files.", 12.5, W_REG, PANEL_DIM, Align::Center);
+        g.text(w / 2.0, h / 2.0 - 8.0, "No playlists yet", 15.0, W_SEMI, HOME_TEXT, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 16.0, "Add a playlist, or scan a folder of", 12.5, W_REG, HOME_DIM, Align::Center);
+        g.text(w / 2.0, h / 2.0 + 36.0, ".mpcpl / .m3u / .m3u8 / .pls files.", 12.5, W_REG, HOME_DIM, Align::Center);
         return;
     }
     g.push_clip(0.0, PLS_LIST_TOP - 4.0, w, h - PLS_LIST_TOP + 4.0);
@@ -2574,27 +2677,32 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
             PlsHit::Toggle(i) => {
                 let e = &view.entries[i];
                 let hover = view.hover == Some(PlsHit::Toggle(i));
-                g.fill_rect(*x, y, *rw, *rh, white_a(if hover { 18 } else { 10 }), 11.0);
+                home_row(g, *x, y, *rw, *rh, 11.0, hover);
                 let (cx, cy) = (x + 20.0, y + rh / 2.0);
                 if e.expanded {
-                    g.polyline(&[(cx - 5.0, cy - 2.5), (cx, cy + 3.0), (cx + 5.0, cy - 2.5)], PANEL_DIM, 1.7);
+                    g.polyline(&[(cx - 5.0, cy - 2.5), (cx, cy + 3.0), (cx + 5.0, cy - 2.5)], HOME_DIM, 1.7);
                 } else {
-                    g.polyline(&[(cx - 2.5, cy - 5.0), (cx + 3.0, cy), (cx - 2.5, cy + 5.0)], PANEL_DIM, 1.7);
+                    g.polyline(&[(cx - 2.5, cy - 5.0), (cx + 3.0, cy), (cx - 2.5, cy + 5.0)], HOME_DIM, 1.7);
                 }
-                draw_nav_icon(g, NavItem::Playlists, x + 44.0, cy, accent);
+                draw_nav_icon(g, NavItem::Playlists, x + 44.0, cy, HOME_ICON);
                 let name = g.elide(&e.name, 14.0, W_SEMI, rw - 118.0);
-                g.text(x + 64.0, y + 19.0, &name, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
+                g.text(x + 64.0, y + 19.0, &name, 14.0, W_SEMI, HOME_TEXT, Align::Left);
                 let src = match e.source {
                     crate::playlists::SRC_CREATED => "Created",
                     crate::playlists::SRC_SCANNED => "Scanned",
                     _ => "Recent",
                 };
-                g.text(x + 64.0, y + 38.0, &format!("{} items  \u{b7}  {src}", e.items.len()), 11.5, W_REG, PANEL_DIM, Align::Left);
+                g.text(x + 64.0, y + 38.0, &format!("{} items  \u{b7}  {src}", e.items.len()), 11.5, W_REG, HOME_DIM, Align::Left);
             }
             PlsHit::Play(i) => {
                 let hover = view.hover == Some(PlsHit::Play(i));
                 let (cx, cy) = (x + 18.0, y + 18.0);
-                g.fill_circle(cx, cy, 16.0, Color::rgba(accent.r, accent.g, accent.b, if hover { 240 } else { 190 }));
+                // Glossy gradient play orb.
+                g.fill_circle(cx, cy + 1.2, 16.4, Color::black(90));
+                g.fill_circle(cx, cy, 16.0, if hover { Color::rgb(118, 112, 255) } else { Color::rgb(94, 106, 250) });
+                g.fill_circle(cx, cy - 4.0, 11.5, Color::rgba(150, 176, 255, if hover { 110 } else { 78 }));
+                g.fill_circle(cx - 4.5, cy - 7.0, 3.6, white_a(if hover { 130 } else { 92 }));
+                g.polyline(&ellipse_pts(cx, cy, 16.0, 16.0), Color::rgba(200, 214, 255, if hover { 200 } else { 140 }), 1.2);
                 g.fill_poly(&[(cx - 4.0, cy - 6.0), (cx - 4.0, cy + 6.0), (cx + 6.0, cy)], Color::WHITE);
                 let _ = i;
             }
@@ -2604,17 +2712,27 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
                 let hover = view.hover == Some(PlsHit::Item(i, j));
                 let current = view.current == Some(item.path.as_path());
                 if current {
-                    g.fill_rect(*x, y, *rw, *rh, Color::rgba(accent.r, accent.g, accent.b, 44), 8.0);
+                    g.fill_grad(*x, y, *rw, *rh, 8.0, Color::rgba(96, 118, 250, 152), Color::rgba(110, 76, 238, 130), true);
+                    g.stroke_rect(x + 0.5, y + 0.5, rw - 1.0, rh - 1.0, 7.5, Color::rgba(180, 195, 255, 128), 1.0);
                 } else if hover {
-                    g.fill_rect(*x, y, *rw, *rh, white_a(14), 8.0);
+                    g.fill_grad(*x, y, *rw, *rh, 8.0, Color::rgba(255, 255, 255, 20), Color::rgba(255, 255, 255, 8), true);
+                }
+                if current {
+                    g.fill_grad(*x + 2.0, y + 6.0, 3.0, rh - 12.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
                 }
                 let missing = !item.exists();
-                let col = if missing { PANEL_DIM } else if current { Color::WHITE } else { PANEL_TEXT };
-                g.text(x + 10.0, y + rh / 2.0, &format!("{}", j + 1), 11.5, W_REG, PANEL_DIM, Align::Left);
+                let col = if missing {
+                    Color::rgb(170, 118, 126)
+                } else if current {
+                    Color::WHITE
+                } else {
+                    HOME_TEXT
+                };
+                g.text(x + 12.0, y + rh / 2.0, &format!("{}", j + 1), 11.5, W_REG, if current { HOME_CYAN } else { HOME_DIM }, Align::Left);
                 let name = g.elide(&item.name(), 13.0, W_REG, rw - 92.0);
                 g.text(x + 38.0, y + rh / 2.0, &name, 13.0, W_REG, col, Align::Left);
                 if let Some(d) = item.duration_ms {
-                    g.text(x + rw - 10.0, y + rh / 2.0, &fmt_time(d as f64 / 1000.0), 11.5, W_REG, PANEL_DIM, Align::Right);
+                    g.text(x + rw - 10.0, y + rh / 2.0, &fmt_time(d as f64 / 1000.0), 11.5, W_REG, if current { Color::rgb(214, 224, 255) } else { HOME_DIM }, Align::Right);
                 }
             }
             _ => {}
@@ -2624,8 +2742,18 @@ pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
 }
 
 // ── Home landing (3x2 grid, mockup) ─────────────────────────────────────────
-// Areas: [Continue Watching | Hero (logo + 4 buttons) | YouTube History]
-//        [Playlists         | Library                 | Settings & more]
+// Glossy dark-glass theme: deep navy/violet backdrop with soft colour glows,
+// gradient glass panels, glossy CTA buttons and the mockup hero banner
+// (glowing upload orb, floating file-type chips, drag & drop hint).
+// Areas: [Continue Watching | Hero (logo + banner + 4 buttons) | YouTube History]
+//        [Playlists         | Library                         | Settings & more]
+
+const HOME_TEXT: Color = Color::rgb(238, 241, 250);
+const HOME_DIM: Color = Color::rgb(158, 168, 202);
+const HOME_CYAN: Color = Color::rgb(84, 214, 255);
+const HOME_VIOLET: Color = Color::rgb(139, 108, 255);
+const HOME_ICON: Color = Color::rgb(162, 178, 255);
+const HOME_BORDER: Color = Color::rgba(150, 165, 255, 46);
 
 fn home_areas(w: f32, h: f32) -> [(f32, f32, f32, f32); 6] {
     let pad = 22.0;
@@ -2641,6 +2769,126 @@ fn home_areas(w: f32, h: f32) -> [(f32, f32, f32, f32); 6] {
     out
 }
 
+/// Soft radial glow built from stacked translucent circles.
+fn home_glow(g: &mut Gfx, cx: f32, cy: f32, radius: f32, c: Color, strength: f32) {
+    let steps = 18usize;
+    for i in (0..steps).rev() {
+        let t = i as f32 / steps as f32;
+        let r = radius * (0.18 + 0.82 * t);
+        let a = ((1.0 - t).powf(2.0) * strength).round() as u8;
+        if a > 0 {
+            g.fill_circle(cx, cy, r, Color::rgba(c.r, c.g, c.b, a));
+        }
+    }
+}
+
+fn ellipse_pts(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
+    let n = 40usize;
+    (0..=n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            (cx + rx * a.cos(), cy + ry * a.sin())
+        })
+        .collect()
+}
+
+/// Glossy glass panel: gradient fill, soft shadow, lit border + top edge.
+fn home_glass(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, hover: bool) {
+    shadow(g, x, y, w, h, r, if hover { 0.62 } else { 0.5 });
+    let (top, bot) = if hover {
+        (Color::rgba(40, 46, 88, 232), Color::rgba(20, 22, 46, 236))
+    } else {
+        (Color::rgba(28, 32, 58, 224), Color::rgba(14, 16, 32, 234))
+    };
+    g.fill_grad(x, y, w, h, r, top, bot, true);
+    // Violet sheen across the top of the glass.
+    g.fill_grad(
+        x + 1.5,
+        y + 1.5,
+        w - 3.0,
+        (h * 0.34).min(74.0),
+        (r - 1.5).max(0.0),
+        Color::rgba(120, 130, 255, 26),
+        Color::rgba(120, 130, 255, 0),
+        true,
+    );
+    // Lit border + glossy top edge.
+    g.stroke_rect(
+        x + 0.5,
+        y + 0.5,
+        w - 1.0,
+        h - 1.0,
+        (r - 0.5).max(0.0),
+        if hover { Color::rgba(165, 180, 255, 96) } else { HOME_BORDER },
+        1.0,
+    );
+    let inset = r * 0.95;
+    g.fill_rect(x + inset, y + 1.2, (w - inset * 2.0).max(0.0), 1.0, white_a(30), 0.5);
+}
+
+/// Glossy inner tile / row (used for lists and the Settings tiles).
+fn home_row(g: &mut Gfx, x: f32, y: f32, w: f32, h: f32, r: f32, hover: bool) {
+    if hover {
+        g.fill_grad(x, y, w, h, r, Color::rgba(78, 88, 178, 150), Color::rgba(42, 46, 108, 140), true);
+        g.stroke_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(0.0), Color::rgba(170, 185, 255, 120), 1.0);
+    } else {
+        g.fill_grad(x, y, w, h, r, Color::rgba(255, 255, 255, 16), Color::rgba(255, 255, 255, 6), true);
+        g.stroke_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, (r - 0.5).max(0.0), white_a(20), 1.0);
+    }
+    g.fill_rect(x + r * 0.8, y + 1.0, (w - r * 1.6).max(0.0), 1.0, white_a(if hover { 26 } else { 16 }), 0.5);
+}
+
+/// Glossy CTA button: primary = blue→violet gradient pill like the mockup
+/// "Open File"; secondary = dark glass with a lit border.
+fn draw_home_button(g: &mut Gfx, r: (f32, f32, f32, f32), label: &str, primary: bool, hover: bool, size: f32) {
+    let (x, y, w, h) = r;
+    shadow(g, x, y + 1.0, w, h, 10.0, if primary { 0.55 } else { 0.32 });
+    if primary {
+        let (c1, c2) = if hover {
+            (Color::rgb(98, 142, 255), Color::rgb(128, 90, 252))
+        } else {
+            (Color::rgb(78, 122, 250), Color::rgb(108, 73, 242))
+        };
+        g.fill_grad(x, y, w, h, 10.0, c1, c2, true);
+        g.fill_grad(x + 2.5, y + 1.2, w - 5.0, h * 0.44, 8.0, white_a(if hover { 76 } else { 58 }), white_a(0), true);
+        g.stroke_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, Color::rgba(196, 210, 255, if hover { 210 } else { 150 }), 1.2);
+        g.text(x + w / 2.0, y + h / 2.0, label, size, W_SEMI, Color::WHITE, Align::Center);
+    } else {
+        let (c1, c2) = if hover {
+            (Color::rgb(52, 60, 106), Color::rgb(38, 44, 84))
+        } else {
+            (Color::rgb(38, 44, 78), Color::rgb(26, 30, 58))
+        };
+        g.fill_grad(x, y, w, h, 10.0, c1, c2, true);
+        g.fill_grad(x + 2.5, y + 1.2, w - 5.0, h * 0.44, 8.0, white_a(if hover { 42 } else { 28 }), white_a(0), true);
+        g.stroke_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.5, Color::rgba(165, 180, 255, if hover { 136 } else { 78 }), 1.2);
+        g.text(x + w / 2.0, y + h / 2.0, label, size, W_REG, HOME_TEXT, Align::Center);
+    }
+}
+
+/// Hero geometry shared by drawing and hit-testing: header height, drop
+/// banner rect, and the 2x2 glossy button rects.
+fn home_hero_geom(x: f32, y: f32, aw: f32, ah: f32) -> (f32, (f32, f32, f32, f32), [(f32, f32, f32, f32); 4]) {
+    let compact = ah < 280.0;
+    let header_h = if compact { 48.0 } else { 62.0 };
+    let btn_h = if compact { 32.0 } else { 38.0 };
+    let btn_gap = if compact { 7.0 } else { 9.0 };
+    let footer = 2.0 * btn_h + btn_gap + 12.0;
+    let bx = x + 12.0;
+    let bw = aw - 24.0;
+    let bh = (ah - header_h - footer - 8.0).max(80.0);
+    let banner = (bx, y + header_h, bw, bh);
+    let col_w = (bw - 8.0) / 2.0;
+    let gy = y + ah - 12.0 - 2.0 * btn_h - btn_gap;
+    let rects = [
+        (bx, gy, col_w, btn_h),
+        (bx + col_w + 8.0, gy, col_w, btn_h),
+        (bx, gy + btn_h + btn_gap, col_w, btn_h),
+        (bx + col_w + 8.0, gy + btn_h + btn_gap, col_w, btn_h),
+    ];
+    (header_h, banner, rects)
+}
+
 fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, f32)> {
     let a = home_areas(w, h);
     let mut hits: Vec<(HomeHit, f32, f32, f32, f32)> = Vec::new();
@@ -2653,13 +2901,11 @@ fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, 
     for i in 0..view.recent.len().min(rows) {
         hits.push((HomeHit::Recent(i), x + 12.0, y + 52.0 + i as f32 * 58.0, aw - 24.0, 52.0));
     }
-    // 2. Hero: logo + four buttons.
+    // 2. Hero: logo + drop banner + four glossy buttons (2x2).
     let (x, y, aw, ah) = a[1];
-    let bw = (aw - 56.0).clamp(160.0, 300.0);
-    let bx = x + (aw - bw) / 2.0;
-    let by = y + ah - 4.0 * 48.0 - 18.0;
-    for (i, hit) in [HomeHit::OpenFile, HomeHit::OpenFolder, HomeHit::StreamUrl, HomeHit::LoadPlaylist].iter().enumerate() {
-        hits.push((*hit, bx, by + i as f32 * 48.0, bw, 40.0));
+    let (_header_h, _banner, btns) = home_hero_geom(x, y, aw, ah);
+    for (hit, r) in [HomeHit::OpenFile, HomeHit::OpenFolder, HomeHit::StreamUrl, HomeHit::LoadPlaylist].iter().zip(btns.iter()) {
+        hits.push((*hit, r.0, r.1, r.2, r.3));
     }
     // 3. YouTube History (soon).
     let (x, y, aw, _ah) = a[2];
@@ -2714,28 +2960,186 @@ pub fn home_visible_entries(view: &HomeView, _w: f32, _h: f32) -> Vec<usize> {
 }
 
 fn home_panel(g: &mut Gfx, r: (f32, f32, f32, f32), title: &str) {
-    glass_box(g, r.0, r.1, r.2, r.3, 18.0, 0.55);
-    g.text(r.0 + 18.0, r.1 + 26.0, title, 16.5, W_SEMI, PANEL_TEXT, Align::Left);
+    home_glass(g, r.0, r.1, r.2, r.3, 18.0, false);
+    // Gradient marker bar + title, then a fading divider (mockup headers).
+    g.fill_grad(r.0 + 18.0, r.1 + 19.0, 3.0, 14.0, 1.5, HOME_CYAN, HOME_VIOLET, true);
+    g.text(r.0 + 28.0, r.1 + 26.0, title, 16.0, W_SEMI, HOME_TEXT, Align::Left);
+    g.fill_grad(
+        r.0 + 16.0,
+        r.1 + 43.0,
+        r.2 - 32.0,
+        1.0,
+        0.0,
+        Color::rgba(150, 165, 255, 52),
+        Color::rgba(150, 165, 255, 0),
+        false,
+    );
 }
 
 fn home_soon_badge(g: &mut Gfx, x: f32, y: f32) {
-    let accent = accent();
-    g.fill_pill(x, y - 10.0, 46.0, 20.0, Color::rgba(accent.r, accent.g, accent.b, 60));
-    g.text(x + 23.0, y, "Soon", 11.0, W_SEMI, accent, Align::Center);
+    g.fill_grad(x, y - 10.0, 46.0, 20.0, 10.0, Color::rgba(128, 96, 255, 214), Color::rgba(74, 112, 250, 204), true);
+    g.text(x + 23.0, y, "Soon", 11.0, W_SEMI, Color::WHITE, Align::Center);
+}
+
+/// Hero panel: logo + two-tone wordmark, the big drop banner with the
+/// glowing upload orb and floating file-type chips, and the 4 glossy buttons.
+fn draw_home_hero(g: &mut Gfx, area: (f32, f32, f32, f32), view: &HomeView) {
+    let (x, y, aw, ah) = area;
+    let (header_h, banner, btns) = home_hero_geom(x, y, aw, ah);
+    let compact = ah < 280.0;
+    let cx = x + aw / 2.0;
+    home_glass(g, x, y, aw, ah, 18.0, false);
+
+    // Header: logo tile + two-tone wordmark (white "Rust", rust-orange "MPC"
+    // like the mockup wordmark) + the same tagline.
+    let word_size = if compact { 21.0 } else { 25.0 };
+    let w1 = g.text_w("Rust", word_size, W_SEMI);
+    let w2 = g.text_w("MPC", word_size, W_SEMI);
+    let logo_s = if compact { 30.0 } else { 36.0 };
+    let gap = 7.0;
+    let total = logo_s + gap + w1 + w2;
+    let left = cx - total / 2.0;
+    let hcy = y + header_h * 0.42;
+    draw_logo(g, left + logo_s / 2.0, hcy, logo_s);
+    g.text(left + logo_s + gap, hcy, "Rust", word_size, W_SEMI, HOME_TEXT, Align::Left);
+    g.text(left + logo_s + gap + w1, hcy, "MPC", word_size, W_SEMI, Color::rgb(255, 138, 66), Align::Left);
+    g.text(
+        cx,
+        y + header_h - 11.0,
+        "Sleek player, MPC-class efficiency",
+        if compact { 10.5 } else { 11.5 },
+        W_REG,
+        HOME_DIM,
+        Align::Center,
+    );
+
+    // ── Big drop banner (mockup: glowing upload orb + floating file chips) ──
+    let (bx, by, bw, bh) = banner;
+    g.stroke_rect(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 15.0, Color::rgba(120, 110, 255, 34), 2.4);
+    g.fill_grad(bx, by, bw, bh, 14.0, Color::rgba(44, 48, 100, 186), Color::rgba(18, 18, 44, 206), true);
+    g.fill_grad(bx + 1.0, by + 1.0, bw - 2.0, bh * 0.5, 13.0, Color::rgba(140, 140, 255, 30), Color::rgba(140, 140, 255, 0), true);
+    g.stroke_rect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 13.5, Color::rgba(150, 165, 255, 84), 1.1);
+
+    let orb_area = (bh - 46.0).max(38.0);
+    let s = (orb_area / 100.0).clamp(0.55, 1.15);
+    let ox = cx;
+    let oy = by + orb_area * 0.52;
+    let hx = (bw / 377.0).clamp(0.62, 1.0);
+    let vs = if compact { s * 0.62 } else { s };
+
+    // Halo + platform rings behind the orb.
+    home_glow(g, ox, oy, 56.0 * s, Color::rgb(112, 104, 255), 8.0);
+    home_glow(g, ox, oy, 32.0 * s, Color::rgb(84, 200, 255), 8.0);
+    g.polyline(&ellipse_pts(ox, oy + 17.0 * s, 36.0 * s, 12.5 * s), Color::rgba(160, 142, 255, 130), 1.5);
+    g.polyline(&ellipse_pts(ox, oy + 17.0 * s, 25.0 * s, 8.5 * s), Color::rgba(96, 206, 255, 150), 1.3);
+    g.polyline(&ellipse_pts(ox, oy + 17.0 * s, 14.0 * s, 4.5 * s), Color::rgba(205, 222, 255, 130), 1.1);
+
+    // Sparkle dots around the orb.
+    for (sx, sy, sr, col) in [
+        (-70.0f32, -40.0f32, 1.4f32, Color::rgba(130, 220, 255, 180)),
+        (74.0, 34.0, 1.2, Color::rgba(170, 150, 255, 170)),
+        (-116.0, 24.0, 1.1, Color::rgba(130, 220, 255, 140)),
+        (118.0, -24.0, 1.0, Color::rgba(170, 150, 255, 140)),
+    ] {
+        g.fill_circle(ox + sx * s * hx, oy + sy * vs, sr * s.max(0.7), col);
+    }
+
+    // Glossy orb with the upload glyph.
+    let orad = 19.0 * s;
+    g.fill_circle(ox, oy, orad + 2.2, Color::rgba(140, 170, 255, 64));
+    g.fill_circle(ox, oy, orad, Color::rgb(62, 102, 240));
+    g.fill_circle(ox, oy - orad * 0.30, orad * 0.72, Color::rgba(132, 170, 255, 96));
+    g.fill_circle(ox - orad * 0.30, oy - orad * 0.48, orad * 0.24, white_a(120));
+    g.polyline(&ellipse_pts(ox, oy, orad, orad), Color::rgba(200, 214, 255, 150), 1.2);
+    let k = s.clamp(0.62, 1.0);
+    let iw = (1.9 * k).max(1.3);
+    g.polyline(
+        &[
+            (ox - 8.0 * k, oy + 3.5 * k),
+            (ox - 8.0 * k, oy + 8.0 * k),
+            (ox + 8.0 * k, oy + 8.0 * k),
+            (ox + 8.0 * k, oy + 3.5 * k),
+        ],
+        Color::WHITE,
+        iw,
+    );
+    g.line(ox, oy + 5.5 * k, ox, oy - 6.5 * k, Color::WHITE, iw);
+    g.polyline(
+        &[(ox - 4.4 * k, oy - 2.2 * k), (ox, oy - 6.5 * k), (ox + 4.4 * k, oy - 2.2 * k)],
+        Color::WHITE,
+        iw,
+    );
+
+    // Floating file-type chips around the orb (mockup).
+    let chips: [(&str, f32, f32); 8] = [
+        ("MKV", -96.0, 2.0),
+        ("MP4", -66.0, -17.0),
+        ("AVI", -35.0, -34.0),
+        ("WEBM", -54.0, 23.0),
+        ("MKA", 58.0, -33.0),
+        ("M3U", 84.0, -15.0),
+        ("M3U8", 102.0, 4.0),
+        ("SRT", 47.0, 22.0),
+    ];
+    for (label, dx, dy) in chips {
+        let ccx = ox + dx * s * hx;
+        let ccy = oy + dy * vs;
+        let tw = g.text_w(label, 9.0, W_SEMI);
+        let cw = tw + 12.0;
+        let ch = 16.0;
+        g.fill_rect(ccx - cw / 2.0 + 0.5, ccy - ch / 2.0 + 1.5, cw, ch, Color::black(70), 4.5);
+        g.fill_grad(
+            ccx - cw / 2.0,
+            ccy - ch / 2.0,
+            cw,
+            ch,
+            4.5,
+            Color::rgba(48, 54, 104, 236),
+            Color::rgba(26, 30, 64, 236),
+            true,
+        );
+        g.stroke_rect(ccx - cw / 2.0 + 0.5, ccy - ch / 2.0 + 0.5, cw - 1.0, ch - 1.0, 4.0, Color::rgba(165, 180, 255, 86), 1.0);
+        g.text(ccx, ccy, label, 9.0, W_SEMI, Color::rgb(228, 233, 252), Align::Center);
+    }
+
+    // Banner captions.
+    let title_size = if compact { 12.5 } else { 14.0 };
+    g.text(cx, by + bh - 40.0, "Drag & Drop Media Here to Play", title_size, W_SEMI, Color::WHITE, Align::Center);
+    g.text(cx, by + bh - 21.0, "Or browse local video, audio, playlists, and subtitles", 10.5, W_REG, HOME_DIM, Align::Center);
+
+    // Glossy action buttons (2x2): primary "Open File" + three glass buttons.
+    let labels: [(&str, bool, bool); 4] = [
+        ("Open File", true, false),
+        ("Open Folder", false, false),
+        ("Stream URL", false, true),
+        ("Load Playlist", false, false),
+    ];
+    let button_hits = [HomeHit::OpenFile, HomeHit::OpenFolder, HomeHit::StreamUrl, HomeHit::LoadPlaylist];
+    for (i, (label, primary, soon)) in labels.iter().enumerate() {
+        let r = btns[i];
+        draw_home_button(
+            g,
+            r,
+            label,
+            *primary,
+            view.hover == Some(button_hits[i]),
+            if compact { 12.0 } else { 13.0 },
+        );
+        if *soon {
+            home_soon_badge(g, r.0 + r.2 - 50.0, r.1 + r.3 / 2.0);
+        }
+    }
 }
 
 pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
-    let accent = accent();
-    // Player-theme background: deep slate + soft accent glows (no bitmap,
-    // so no extra memory; panels above are translucent glass).
-    g.fill_rect(0.0, 0.0, w, h, Color::rgb(10, 13, 20), 0.0);
-    for (gx, gy, gr) in [(w * 0.5, h * 0.28, w * 0.42), (w * 0.12, h * 0.95, w * 0.3), (w * 0.92, h * 0.08, w * 0.26)] {
-        for i in (0..12).rev() {
-            let r = gr * (0.25 + i as f32 / 12.0);
-            let a = (5.0 * (1.0 - i as f32 / 13.0)).max(1.0) as u8;
-            g.fill_circle(gx, gy, r, Color::rgba(accent.r, accent.g, accent.b, a));
-        }
-    }
+    // Mockup backdrop: deep navy/purple with violet, blue and cyan glows.
+    g.fill_grad(0.0, 0.0, w, h, 0.0, Color::rgb(8, 11, 22), Color::rgb(17, 12, 34), true);
+    home_glow(g, w * 0.54, h * 0.16, w * 0.44, Color::rgb(104, 84, 255), 7.5);
+    home_glow(g, w * 0.10, h * 0.94, w * 0.34, Color::rgb(54, 104, 255), 6.5);
+    home_glow(g, w * 0.92, h * 0.12, w * 0.28, Color::rgb(150, 76, 226), 6.0);
+    home_glow(g, w * 0.46, h * 0.56, w * 0.30, Color::rgb(70, 74, 214), 4.5);
+    home_glow(g, w * 0.80, h * 0.86, w * 0.26, Color::rgb(46, 150, 226), 4.0);
+
     let a = home_areas(w, h);
     let hits = home_layout(view, w, h);
     let rect_of = |hit: HomeHit| hits.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
@@ -2743,14 +3147,14 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     // 1. Continue Watching (recent files)
     home_panel(g, a[0], "Continue Watching");
     if view.recent.is_empty() {
-        g.text(a[0].0 + 18.0, a[0].1 + 76.0, "Nothing played yet.", 13.0, W_REG, PANEL_DIM, Align::Left);
-        g.text(a[0].0 + 18.0, a[0].1 + 98.0, "Open a file and it will show up here.", 12.0, W_REG, PANEL_DIM, Align::Left);
+        g.text(a[0].0 + 18.0, a[0].1 + 76.0, "Nothing played yet.", 13.0, W_REG, HOME_DIM, Align::Left);
+        g.text(a[0].0 + 18.0, a[0].1 + 98.0, "Open a file and it will show up here.", 12.0, W_REG, HOME_DIM, Align::Left);
     }
     for (hit, x, y, rw, rh) in &hits {
         if let HomeHit::Recent(i) = *hit {
             if let Some(r) = view.recent.get(i) {
                 let hover = view.hover == Some(*hit);
-                g.fill_rect(*x, *y, *rw, *rh, white_a(if hover { 20 } else { 10 }), 11.0);
+                home_row(g, *x, *y, *rw, *rh, 11.0, hover);
                 let entry = view.entries.iter().find(|e| e.path == r.path);
                 let mut drew = false;
                 if let Some(e) = entry {
@@ -2761,27 +3165,27 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
                     }
                 }
                 if !drew {
-                    g.fill_rect(x + 6.0, y + 6.0, 72.0, rh - 12.0, white_a(9), 8.0);
+                    g.fill_rect(x + 6.0, y + 6.0, 72.0, rh - 12.0, Color::rgba(26, 32, 62, 220), 8.0);
                     let music = matches!(ext_of(&r.path).as_str(), "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus");
-                    draw_nav_icon(g, if music { NavItem::Music } else { NavItem::Library }, x + 42.0, y + rh / 2.0, PANEL_DIM);
+                    draw_nav_icon(g, if music { NavItem::Music } else { NavItem::Library }, x + 42.0, y + rh / 2.0, HOME_ICON);
                 }
                 let title = r.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let t = g.elide(&title, 13.5, W_SEMI, rw - 96.0);
-                g.text(x + 90.0, y + 19.0, &t, 13.5, W_SEMI, PANEL_TEXT, Align::Left);
+                g.text(x + 90.0, y + 19.0, &t, 13.5, W_SEMI, HOME_TEXT, Align::Left);
                 let meta = match entry {
                     Some(e) if e.in_progress() => format!("Resume at {}", fmt_time(e.resume_secs)),
                     Some(e) => e.folder_name(),
                     None => r.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 };
                 let m = g.elide(&meta, 11.5, W_REG, rw - 96.0);
-                g.text(x + 90.0, y + 38.0, &m, 11.5, W_REG, PANEL_DIM, Align::Left);
+                g.text(x + 90.0, y + 38.0, &m, 11.5, W_REG, HOME_DIM, Align::Left);
                 if let Some(e) = entry {
                     if e.in_progress() {
                         if let Some(d) = e.duration_ms {
                             if d > 0 {
                                 let frac = (e.resume_secs * 1000.0 / d as f64).clamp(0.0, 1.0) as f32;
-                                g.fill_rect(x + 6.0, y + rh - 5.0, rw - 12.0, 3.0, white_a(40), 1.5);
-                                g.fill_rect(x + 6.0, y + rh - 5.0, (rw - 12.0) * frac, 3.0, accent, 1.5);
+                                g.fill_rect(x + 6.0, y + rh - 6.0, rw - 12.0, 3.0, white_a(34), 1.5);
+                                g.fill_grad(x + 6.0, y + rh - 6.0, ((rw - 12.0) * frac).max(2.0), 3.0, 1.5, HOME_CYAN, HOME_VIOLET, false);
                             }
                         }
                     }
@@ -2790,46 +3194,21 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
         }
     }
 
-    // 2. Hero: logo + four buttons (mockup center)
-    glass_box(g, a[1].0, a[1].1, a[1].2, a[1].3, 18.0, 0.45);
-    let (cx, top) = (a[1].0 + a[1].2 / 2.0, a[1].1);
-    draw_logo(g, cx, top + 62.0, 84.0);
-    g.text(cx, top + 128.0, "RustMPC", 30.0, W_SEMI, PANEL_TEXT, Align::Center);
-    g.text(cx, top + 154.0, "Sleek player, MPC-class efficiency", 12.5, W_REG, PANEL_DIM, Align::Center);
-    for (hit, label, primary) in [
-        (HomeHit::OpenFile, "Open File", true),
-        (HomeHit::OpenFolder, "Open Folder", false),
-        (HomeHit::StreamUrl, "Stream URL", false),
-        (HomeHit::LoadPlaylist, "Load Playlist", false),
-    ] {
-        if let Some(r) = rect_of(hit) {
-            let hover = view.hover == Some(hit);
-            if primary {
-                g.fill_rect(r.0, r.1, r.2, r.3, Color::rgba(accent.r, accent.g, accent.b, if hover { 240 } else { 210 }), 11.0);
-                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 14.0, W_SEMI, Color::WHITE, Align::Center);
-            } else {
-                g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 26 } else { 14 }), 11.0);
-                g.stroke_rect(r.0, r.1, r.2, r.3, 11.0, white_a(30), 1.0);
-                g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 14.0, W_REG, PANEL_TEXT, Align::Center);
-            }
-            if hit == HomeHit::StreamUrl {
-                home_soon_badge(g, r.0 + r.2 - 58.0, r.1 + r.3 / 2.0);
-            }
-        }
-    }
+    // 2. Hero: logo + drop banner + four glossy buttons (mockup center)
+    draw_home_hero(g, a[1], view);
 
     // 3. YouTube History (soon)
     home_panel(g, a[2], "YouTube History");
     home_soon_badge(g, a[2].0 + a[2].2 - 64.0, a[2].1 + 26.0);
-    g.text(a[2].0 + 18.0, a[2].1 + 76.0, "Your watched YouTube videos", 13.0, W_REG, PANEL_DIM, Align::Left);
-    g.text(a[2].0 + 18.0, a[2].1 + 98.0, "will appear here.", 13.0, W_REG, PANEL_DIM, Align::Left);
+    g.text(a[2].0 + 18.0, a[2].1 + 76.0, "Your watched YouTube videos", 13.0, W_REG, HOME_DIM, Align::Left);
+    g.text(a[2].0 + 18.0, a[2].1 + 98.0, "will appear here.", 13.0, W_REG, HOME_DIM, Align::Left);
     for i in 0..3 {
         let y = a[2].1 + 124.0 + i as f32 * 58.0;
         if y + 52.0 < a[2].1 + a[2].3 - 10.0 {
-            g.fill_rect(a[2].0 + 12.0, y, a[2].2 - 24.0, 52.0, white_a(6), 11.0);
-            g.fill_rect(a[2].0 + 18.0, y + 6.0, 72.0, 40.0, white_a(8), 8.0);
-            g.fill_rect(a[2].0 + 102.0, y + 14.0, (a[2].2 - 150.0).max(40.0), 10.0, white_a(10), 5.0);
-            g.fill_rect(a[2].0 + 102.0, y + 32.0, (a[2].2 - 200.0).max(30.0), 8.0, white_a(7), 4.0);
+            home_row(g, a[2].0 + 12.0, y, a[2].2 - 24.0, 52.0, 11.0, false);
+            g.fill_rect(a[2].0 + 18.0, y + 6.0, 72.0, 40.0, Color::rgba(26, 32, 62, 200), 8.0);
+            g.fill_rect(a[2].0 + 102.0, y + 14.0, (a[2].2 - 150.0).max(40.0), 10.0, white_a(12), 5.0);
+            g.fill_rect(a[2].0 + 102.0, y + 32.0, (a[2].2 - 200.0).max(30.0), 8.0, white_a(8), 4.0);
         }
     }
 
@@ -2837,21 +3216,21 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     home_panel(g, a[3], "Playlists");
     if let Some(r) = rect_of(HomeHit::OpenPlaylists) {
         let hover = view.hover == Some(HomeHit::OpenPlaylists);
-        g.text(r.0 + r.2, r.1 + r.3 / 2.0, "All", 12.5, W_REG, if hover { Color::WHITE } else { accent }, Align::Right);
+        g.text(r.0 + r.2, r.1 + r.3 / 2.0, "All", 12.5, W_REG, if hover { Color::WHITE } else { HOME_CYAN }, Align::Right);
     }
     if view.playlists.is_empty() {
-        g.text(a[3].0 + 18.0, a[3].1 + 76.0, "No playlists yet.", 13.0, W_REG, PANEL_DIM, Align::Left);
-        g.text(a[3].0 + 18.0, a[3].1 + 98.0, "Load one, or scan a playlist folder.", 12.0, W_REG, PANEL_DIM, Align::Left);
+        g.text(a[3].0 + 18.0, a[3].1 + 76.0, "No playlists yet.", 13.0, W_REG, HOME_DIM, Align::Left);
+        g.text(a[3].0 + 18.0, a[3].1 + 98.0, "Load one, or scan a playlist folder.", 12.0, W_REG, HOME_DIM, Align::Left);
     }
     for (hit, x, y, rw, rh) in &hits {
         if let HomeHit::Playlist(i) = *hit {
             if let Some(p) = view.playlists.get(i) {
                 let hover = view.hover == Some(*hit);
-                g.fill_rect(*x, *y, *rw, *rh, white_a(if hover { 20 } else { 10 }), 11.0);
-                draw_nav_icon(g, NavItem::Playlists, x + 26.0, y + rh / 2.0, accent);
+                home_row(g, *x, *y, *rw, *rh, 11.0, hover);
+                draw_nav_icon(g, NavItem::Playlists, x + 26.0, y + rh / 2.0, HOME_ICON);
                 let t = g.elide(&p.name, 14.0, W_SEMI, rw - 150.0);
-                g.text(x + 48.0, y + rh / 2.0, &t, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
-                g.text(x + rw - 14.0, y + rh / 2.0, &format!("{} items", p.items.len()), 11.5, W_REG, PANEL_DIM, Align::Right);
+                g.text(x + 48.0, y + rh / 2.0, &t, 14.0, W_SEMI, HOME_TEXT, Align::Left);
+                g.text(x + rw - 14.0, y + rh / 2.0, &format!("{} items", p.items.len()), 11.5, W_REG, HOME_DIM, Align::Right);
             }
         }
     }
@@ -2860,7 +3239,7 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     home_panel(g, a[4], "Library");
     if let Some(r) = rect_of(HomeHit::OpenLibrary) {
         let hover = view.hover == Some(HomeHit::OpenLibrary);
-        g.text(r.0 + r.2, r.1 + r.3 / 2.0, "Open", 12.5, W_REG, if hover { Color::WHITE } else { accent }, Align::Right);
+        g.text(r.0 + r.2, r.1 + r.3 / 2.0, "Open", 12.5, W_REG, if hover { Color::WHITE } else { HOME_CYAN }, Align::Right);
     }
     g.text(
         a[4].0 + 18.0,
@@ -2868,31 +3247,29 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
         &format!("{} items  \u{b7}  {} folders", view.entries.len(), view.folders.len()),
         11.5,
         W_REG,
-        PANEL_DIM,
+        HOME_DIM,
         Align::Left,
     );
     if view.folders.is_empty() {
-        g.text(a[4].0 + 18.0, a[4].1 + 84.0, "No library folders yet.", 13.0, W_REG, PANEL_DIM, Align::Left);
+        g.text(a[4].0 + 18.0, a[4].1 + 84.0, "No library folders yet.", 13.0, W_REG, HOME_DIM, Align::Left);
     }
     for (hit, x, y, rw, rh) in &hits {
         if let HomeHit::FolderToggle(fi) = *hit {
             if let Some(folder) = view.folders.get(fi) {
                 let hover = view.hover == Some(*hit);
-                g.fill_rect(*x, *y, *rw, *rh, white_a(if hover { 20 } else { 10 }), 11.0);
-                draw_nav_icon(g, NavItem::OpenFolder, x + 26.0, y + rh / 2.0, accent);
+                home_row(g, *x, *y, *rw, *rh, 11.0, hover);
+                draw_nav_icon(g, NavItem::OpenFolder, x + 26.0, y + rh / 2.0, HOME_ICON);
                 let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string());
                 let count = view.entries.iter().filter(|e| e.path.starts_with(folder)).count();
                 let t = g.elide(&name, 14.0, W_SEMI, rw - 150.0);
-                g.text(x + 48.0, y + 18.0, &t, 14.0, W_SEMI, PANEL_TEXT, Align::Left);
-                g.text(x + 48.0, y + 36.0, &format!("{} items", count), 11.5, W_REG, PANEL_DIM, Align::Left);
+                g.text(x + 48.0, y + 18.0, &t, 14.0, W_SEMI, HOME_TEXT, Align::Left);
+                g.text(x + 48.0, y + 36.0, &format!("{} items", count), 11.5, W_REG, HOME_DIM, Align::Left);
             }
         }
     }
     if let Some(r) = rect_of(HomeHit::AddFolder) {
         let hover = view.hover == Some(HomeHit::AddFolder);
-        g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 26 } else { 14 }), 11.0);
-        g.stroke_rect(r.0, r.1, r.2, r.3, 11.0, white_a(30), 1.0);
-        g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, "+  Add folder", 13.5, W_REG, PANEL_TEXT, Align::Center);
+        draw_home_button(g, r, "+  Add folder", false, hover, 13.0);
     }
 
     // 6. Settings & more
@@ -2905,18 +3282,18 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     ] {
         if let Some(r) = rect_of(hit) {
             let hover = view.hover == Some(hit);
-            g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 20 } else { 10 }), 12.0);
+            home_row(g, r.0, r.1, r.2, r.3, 12.0, hover);
             let icon = match hit {
                 HomeHit::Settings => NavItem::Settings,
                 HomeHit::OpenFavorites => NavItem::Favorites,
                 HomeHit::Soon(1) => NavItem::Music,
                 _ => NavItem::Library,
             };
-            draw_nav_icon(g, icon, r.0 + 24.0, r.1 + 24.0, accent);
-            g.text(r.0 + 14.0, r.1 + 46.0, label, 13.5, W_SEMI, PANEL_TEXT, Align::Left);
-            g.text(r.0 + 14.0, r.1 + 60.0, sub, 10.5, W_REG, PANEL_DIM, Align::Left);
+            draw_nav_icon(g, icon, r.0 + 24.0, r.1 + 24.0, HOME_ICON);
+            g.text(r.0 + 14.0, r.1 + 46.0, label, 13.5, W_SEMI, HOME_TEXT, Align::Left);
+            g.text(r.0 + 14.0, r.1 + 60.0, sub, 10.5, W_REG, HOME_DIM, Align::Left);
             if soon {
-                home_soon_badge(g, r.0 + r.2 - 58.0, r.1 + 20.0);
+                home_soon_badge(g, r.0 + r.2 - 56.0, r.1 + 20.0);
             }
         }
     }
@@ -2926,8 +3303,8 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
             g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
         }
         let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
-        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, PANEL_TEXT, 1.6);
-        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, HOME_TEXT, 1.6);
+        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, HOME_TEXT, 1.6);
     }
 }
 

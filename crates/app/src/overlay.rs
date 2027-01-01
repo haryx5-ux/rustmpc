@@ -262,6 +262,41 @@ impl<'a> Gfx<'a> {
         }
     }
 
+    /// Filled rect (optionally rounded) with a two-stop linear gradient.
+    /// `vertical` = top→bottom, otherwise left→right.
+    pub fn fill_grad(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, from: Color, to: Color, vertical: bool) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        unsafe {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: d2c(from) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: d2c(to) },
+            ];
+            let Ok(coll) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x, y },
+                endPoint: D2D_POINT_2F { x: if vertical { x } else { x + w }, y: if vertical { y + h } else { y } },
+            };
+            let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
+                return;
+            };
+            if radius <= 0.0 {
+                let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+                let _ = self.rt.FillRectangle(&r, &grad);
+            } else {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    radiusX: radius.min(w / 2.0),
+                    radiusY: radius.min(h / 2.0),
+                };
+                let _ = self.rt.FillRoundedRectangle(&rr, &grad);
+            }
+        }
+    }
+
     // ── text ──────────────────────────────────────────────────────────────
     fn format(&self, size: f32, weight: i32) -> Option<IDWriteTextFormat> {
         let key = ((size * 10.0).round() as i32, weight);
