@@ -12,8 +12,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "ts", "m2ts", "wmv", "flv", "mpg", "mpeg", "3gp",
+    "m4v", "vob", "ogv", "3g2", "f4v",
 ];
-pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma"];
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "aiff", "ape",
+];
 
 pub fn ext_of(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default()

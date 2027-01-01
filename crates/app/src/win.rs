@@ -249,6 +249,8 @@ extern "system" {
     pub fn RegSetValueExW(hkey: isize, value: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
     pub fn RegDeleteTreeW(hkey: isize, sub_key: *const u16) -> i32;
     pub fn RegCloseKey(hkey: isize) -> i32;
+    pub fn RegOpenKeyExW(hkey: isize, sub_key: *const u16, options: u32, access: u32, result: *mut isize) -> i32;
+    pub fn RegDeleteValueW(hkey: isize, value: *const u16) -> i32;
     pub fn RegGetValueW(
         hkey: isize,
         sub_key: *const u16,
@@ -265,6 +267,7 @@ extern "system" {
     pub fn DragAcceptFiles(hwnd: HWND, accept: i32);
     pub fn DragQueryFileW(drop: *mut c_void, index: u32, buf: *mut u16, count: u32) -> u32;
     pub fn DragFinish(drop: *mut c_void);
+    pub fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -558,10 +561,62 @@ pub fn reg_delete_tree(sub_key: &str) {
     }
 }
 
-const OPEN_WITH_EXTS: &[&str] = &[
-    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts",
-    ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus",
-    ".mpcpl", ".m3u", ".m3u8", ".pls",
+/// Read a REG_SZ value from HKCU, `None` if missing.
+pub fn reg_string(sub_key: &str, value: &str) -> Option<String> {
+    let (key, val) = (wide(sub_key), wide(value));
+    let mut len: u32 = 0;
+    let rc = unsafe {
+        RegGetValueW(HKCU, key.as_ptr(), val.as_ptr(), 0x0000_0002, std::ptr::null_mut(), std::ptr::null_mut(), &mut len)
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len / 2) as usize + 1];
+    let mut len2 = (buf.len() * 2) as u32;
+    let rc = unsafe {
+        RegGetValueW(HKCU, key.as_ptr(), val.as_ptr(), 0x0000_0002, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len2)
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string())
+}
+
+/// Delete one HKCU value, leaving the key and other values alone.
+pub fn reg_delete_value(sub_key: &str, value: &str) {
+    unsafe {
+        let mut key: isize = 0;
+        // KEY_SET_VALUE; open (not create) so cleanup creates nothing.
+        if RegOpenKeyExW(HKCU, wide(sub_key).as_ptr(), 0, 0x0002, &mut key) == 0 {
+            RegDeleteValueW(key, wide(value).as_ptr());
+            RegCloseKey(key);
+        }
+    }
+}
+
+/// (ProgId, type description, extensions) per media kind. Keep the
+/// extensions in sync with library::VIDEO_EXTS / AUDIO_EXTS.
+const ASSOC_KINDS: &[(&str, &str, &[&str])] = &[
+    (
+        "RustMPC.Video",
+        "RustMPC video file",
+        &[
+            ".mp4", ".mkv", ".webm", ".mov", ".avi", ".ts", ".m2ts", ".wmv", ".flv", ".mpg",
+            ".mpeg", ".3gp", ".m4v", ".vob", ".ogv", ".3g2", ".f4v",
+        ],
+    ),
+    (
+        "RustMPC.Audio",
+        "RustMPC audio file",
+        &[
+            ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus", ".wma", ".aiff", ".ape",
+        ],
+    ),
+    (
+        "RustMPC.Playlist",
+        "RustMPC playlist file",
+        &[".mpcpl", ".m3u", ".m3u8", ".pls"],
+    ),
 ];
 
 /// Register in Windows "Open with" (per-user, no admin). Idempotent.
@@ -571,14 +626,81 @@ pub fn register_open_with() {
     let base = r"Software\Classes\Applications\RustMPC.exe";
     reg_set_string(base, "FriendlyAppName", "RustMPC");
     reg_set_string(&format!(r"{base}\shell\open\command"), "", &format!("\"{exe}\" \"%1\""));
-    for ext in OPEN_WITH_EXTS {
-        reg_set_string(&format!(r"{base}\SupportedTypes"), ext, "");
+    for (_, _, exts) in ASSOC_KINDS {
+        for ext in *exts {
+            reg_set_string(&format!(r"{base}\SupportedTypes"), ext, "");
+        }
     }
 }
 
 /// Undo register_open_with (the --uninstall cleanup).
 pub fn unregister_open_with() {
     reg_delete_tree(r"Software\Classes\Applications\RustMPC.exe");
+}
+
+fn notify_assoc_changed() {
+    // SHCNE_ASSOCCHANGED: Explorer refreshes icons / Open with lists.
+    unsafe { SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null()) };
+}
+
+/// Register file associations the supported per-user way: ProgIds +
+/// Capabilities + RegisteredApplications, so RustMPC appears in Windows
+/// Settings > Default apps and in "Open with". This never touches the
+/// user's chosen defaults (UserChoice) - picking RustMPC as default is
+/// the user's click in Settings or Open with > Always. Idempotent;
+/// skips the writes (and the shell notify) when already registered for
+/// this exe path, unless `force`.
+pub fn register_file_associations(force: bool) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy().to_string();
+    let command = format!("\"{exe}\" \"%1\"");
+    if !force
+        && reg_string(r"Software\Classes\RustMPC.Video\shell\open\command", "").as_deref()
+            == Some(command.as_str())
+        && reg_string(r"Software\RegisteredApplications", "RustMPC").is_some()
+        && reg_string(r"Software\RustMPC\Capabilities", "ApplicationName").is_some()
+    {
+        return;
+    }
+    for (prog_id, description, exts) in ASSOC_KINDS {
+        let base = format!(r"Software\Classes\{prog_id}");
+        reg_set_string(&base, "", description);
+        reg_set_string(&format!(r"{base}\DefaultIcon"), "", &format!("\"{exe}\",0"));
+        reg_set_string(&format!(r"{base}\shell\open"), "FriendlyAppName", "RustMPC");
+        reg_set_string(&format!(r"{base}\shell\open\command"), "", &command);
+        for ext in *exts {
+            reg_set_string(
+                &format!(r"Software\Classes\{ext}\OpenWithProgids"),
+                prog_id,
+                "",
+            );
+            reg_set_string(r"Software\RustMPC\Capabilities\FileAssociations", ext, prog_id);
+        }
+    }
+    let caps = r"Software\RustMPC\Capabilities";
+    reg_set_string(caps, "ApplicationName", "RustMPC");
+    reg_set_string(
+        caps,
+        "ApplicationDescription",
+        "Sleek Windows media player in Rust, dedicated to cloning the MPC experience",
+    );
+    reg_set_string(caps, "ApplicationIcon", &format!("{exe},0"));
+    reg_set_string(r"Software\RegisteredApplications", "RustMPC", caps);
+    notify_assoc_changed();
+}
+
+/// Undo register_file_associations (the --uninstall cleanup). Only our
+/// own ProgIds/values are removed; other apps' entries stay untouched.
+pub fn unregister_file_associations() {
+    for (prog_id, _, exts) in ASSOC_KINDS {
+        reg_delete_tree(&format!(r"Software\Classes\{prog_id}"));
+        for ext in *exts {
+            reg_delete_value(&format!(r"Software\Classes\{ext}\OpenWithProgids"), prog_id);
+        }
+    }
+    reg_delete_tree(r"Software\RustMPC");
+    reg_delete_value(r"Software\RegisteredApplications", "RustMPC");
+    notify_assoc_changed();
 }
 
 /// Magic tag for our WM_COPYDATA payload ("RPMC"), so foreign senders are ignored.

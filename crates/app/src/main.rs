@@ -28,7 +28,8 @@ static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
 
 const MEDIA_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "mp3", "flac", "wav", "ogg", "m4a", "aac",
-    "opus", "ts", "m2ts", "wmv", "flv", "mpg", "mpeg", "3gp", "wma",
+    "opus", "ts", "m2ts", "wmv", "flv", "mpg", "mpeg", "3gp", "wma", "m4v", "vob",
+    "ogv", "3g2", "f4v", "aiff", "ape",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4936,6 +4937,17 @@ fn instance_scope() -> String {
 fn main() {
     if std::env::args().any(|a| a == "--uninstall") {
         unregister_open_with();
+        unregister_file_associations();
+        return;
+    }
+    if std::env::args().any(|a| a == "--register-associations") {
+        register_open_with();
+        register_file_associations(true);
+        return;
+    }
+    if std::env::args().any(|a| a == "--unregister-associations") {
+        unregister_open_with();
+        unregister_file_associations();
         return;
     }
     let cli = parse_cli();
@@ -4952,6 +4964,7 @@ fn main() {
         // and play here rather than dropping the user's files.
     }
     register_open_with();
+    register_file_associations(false);
     let mut settings = Settings::load();
     if let Some(hw) = &cli.hwdec {
         settings.hwdec = hw.clone();
