@@ -289,6 +289,8 @@ pub struct Snapshot<'a> {
     pub sub_rows: &'a [(String, String)],
     pub sub_key_set: bool,
     pub sub_langs_label: &'a str,
+    /// (label, kind 0=busy 1=ok 2=error, pulse phase 0..1)
+    pub sub_notice: Option<(&'a str, u8, f32)>,
     pub popup: Option<Popup>,
     pub scroll: f32,
     pub hover: Option<Control>,
@@ -1332,6 +1334,25 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
             g.stroke_rect(*x, cy, *cw, 27.0, 13.5, white_a(26), 1.0);
             g.text(x + cw / 2.0, cy + 13.5, label, 12.0, W_REG, Color::rgba(235, 238, 245, 225), Align::Center);
         }
+    }
+
+    // Subtitle status pill, centred in the space between the control
+    // row and the info chips: searching / downloading / active.
+    if let Some((label, kind, phase)) = snap.sub_notice {
+        let cy = BOTTOM_H - 58.0;
+        let lw = g.text_w(label, 13.0, W_SEMI);
+        let pw = (lw + 52.0).min(w - 40.0).round();
+        let px = ((w - pw) / 2.0).round();
+        glass_box(g, px, cy - 16.0, pw, 32.0, 16.0, 1.0);
+        let dot = match kind {
+            1 => Color::rgb(74, 222, 128),
+            2 => Color::rgb(248, 113, 113),
+            _ => accent,
+        };
+        let pulse = if kind == 0 { 0.45 + 0.55 * (phase * std::f32::consts::TAU).sin().abs() } else { 1.0 };
+        g.fill_circle(px + 20.0, cy, 4.5, dot.mul(pulse));
+        let shown = g.elide(label, 13.0, W_SEMI, pw - 44.0);
+        g.text(px + 32.0, cy, &shown, 13.0, W_SEMI, white, Align::Left);
     }
 
     // ── Seek bar ──────────────────────────────────────────────────────────

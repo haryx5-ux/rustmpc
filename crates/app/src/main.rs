@@ -194,6 +194,12 @@ pub struct App {
     sub_for: Option<PathBuf>,
     sub_auto_pick: bool,
     sub_info_refresh: Option<Instant>,
+    /// Bottom-bar status pill: (label, kind 0=busy 1=ok 2=error, since).
+    sub_notice: Option<(String, u8, Instant)>,
+    /// Language label of a just-downloaded subtitle awaiting the
+    /// selected-track confirmation before the panel closes.
+    sub_pending_lang: Option<String>,
+    sub_active_tries: u8,
 }
 
 enum SubEvent {
@@ -219,6 +225,12 @@ impl App {
         self.needs_repaint = true;
     }
 
+    fn set_sub_notice(&mut self, label: String, kind: u8) {
+        self.sub_notice = Some((label, kind, Instant::now()));
+        self.show_controls();
+        self.needs_repaint = true;
+    }
+
     fn sub_langs(&self) -> Vec<String> {
         let langs: Vec<String> = self.settings.subs_langs.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
         if langs.is_empty() { vec!["en".into(), "id".into()] } else { langs }
@@ -234,6 +246,7 @@ impl App {
         self.sub_candidates.clear();
         self.sub_rows.clear();
         self.sub_status = "Searching SubDL + SubtitleCat\u{2026}".into();
+        self.set_sub_notice("Searching subtitles\u{2026}".into(), 0);
         self.popup = Some(Popup::SubDownload);
         self.scroll = 0.0;
         let (tx, rx) = channel();
@@ -249,8 +262,13 @@ impl App {
     }
 
     fn pick_sub(&mut self, i: usize) {
+        if self.sub_rx.is_some() {
+            return; // a search/download is already running
+        }
         let (Some(cand), Some(video)) = (self.sub_candidates.get(i).cloned(), self.sub_for.clone()) else { return };
+        self.sub_pending_lang = Some(cand.lang.to_ascii_uppercase());
         self.sub_status = format!("Downloading {} {} subtitle\u{2026}", cand.lang.to_ascii_uppercase(), cand.provider);
+        self.set_sub_notice(format!("Downloading {} subtitle ({})\u{2026}", cand.lang.to_ascii_uppercase(), cand.provider), 0);
         let (tx, rx) = channel();
         self.sub_rx = Some(rx);
         let config = settings::config_dir();
@@ -262,11 +280,41 @@ impl App {
     }
 
     fn poll_subs(&mut self) {
+        // Expire finished notices (busy ones stay until replaced).
+        if matches!(&self.sub_notice, Some((_, 0, _))) && self.controls_visible {
+            self.needs_repaint = true; // pulse animation
+        }
+        if let Some((_, kind, at)) = &self.sub_notice {
+            if *kind != 0 && at.elapsed() > std::time::Duration::from_secs(4) {
+                self.sub_notice = None;
+                self.needs_repaint = true;
+            }
+        }
         if let Some(at) = self.sub_info_refresh {
             if at.elapsed() > std::time::Duration::from_millis(400) {
-                self.sub_info_refresh = None;
                 self.info = self.player().media_info();
                 self.needs_repaint = true;
+                if let Some(lang) = self.sub_pending_lang.clone() {
+                    let active = self.info.tracks.iter().any(|t| t.kind == "sub" && t.selected);
+                    if active {
+                        self.sub_info_refresh = None;
+                        self.sub_pending_lang = None;
+                        self.sub_status = format!("Subtitles active \u{b7} {lang}");
+                        self.set_sub_notice(format!("Subtitles active \u{b7} {lang}"), 1);
+                        if self.popup == Some(Popup::SubDownload) {
+                            self.close_popup();
+                        }
+                    } else if self.sub_active_tries < 5 {
+                        self.sub_active_tries += 1;
+                        self.sub_info_refresh = Some(Instant::now());
+                    } else {
+                        self.sub_info_refresh = None;
+                        self.sub_pending_lang = None;
+                        self.set_sub_notice("Subtitle downloaded (not confirmed active)".into(), 2);
+                    }
+                } else {
+                    self.sub_info_refresh = None;
+                }
             }
         }
         let Some(rx) = &self.sub_rx else { return };
@@ -292,6 +340,11 @@ impl App {
                 } else {
                     format!("{} found ({})", self.sub_candidates.len(), outcome.notes.join("; "))
                 };
+                if self.sub_candidates.is_empty() {
+                    self.set_sub_notice("No subtitles found".into(), 2);
+                } else {
+                    self.set_sub_notice(format!("{} subtitles found \u{2014} pick one", self.sub_candidates.len()), 1);
+                }
                 self.needs_repaint = true;
                 if self.sub_auto_pick && !self.sub_candidates.is_empty() {
                     self.sub_auto_pick = false;
@@ -302,10 +355,11 @@ impl App {
                 self.sub_rx = None;
                 self.player().cmd(&["sub-add", &saved.to_string_lossy(), "select"]);
                 self.settings.subtitles_on = true;
+                self.sub_active_tries = 0;
                 self.sub_info_refresh = Some(Instant::now());
                 let name = saved.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                self.sub_status = format!("Saved {name}");
-                self.toast(format!("Subtitle saved: {name}"));
+                self.sub_status = format!("Downloaded {name} \u{2014} loading\u{2026}");
+                self.set_sub_notice(format!("Subtitle downloaded \u{b7} {name}"), 0);
                 self.needs_repaint = true;
             }
             Ok(SubEvent::DownloadDone(Err(e))) => {
@@ -3294,6 +3348,9 @@ impl App {
                 sub_rows: &self.sub_rows,
                 sub_key_set: !self.settings.subdl_api_key.trim().is_empty(),
                 sub_langs_label: &self.settings.subs_langs,
+                sub_notice: self.sub_notice.as_ref().map(|(label, kind, at)| {
+                    (label.as_str(), *kind, (at.elapsed().as_secs_f32() % 1.0))
+                }),
                 popup: self.popup,
                 scroll: self.scroll,
                 hover: self.hover,
@@ -5505,6 +5562,9 @@ fn main() {
         sub_for: None,
         sub_auto_pick: false,
         sub_info_refresh: None,
+        sub_notice: None,
+        sub_pending_lang: None,
+        sub_active_tries: 0,
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
