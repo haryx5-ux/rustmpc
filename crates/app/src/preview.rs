@@ -21,6 +21,15 @@ pub struct PreviewFrame {
     pub pixels: Arc<Vec<u8>>, // BGRA, tightly packed
 }
 
+pub fn log(msg: &str) {
+    if let Ok(path) = std::env::var("RUSTMPC_PREVIEW_LOG") {
+        use std::io::Write;
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(fh, "{msg}");
+        }
+    }
+}
+
 pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<PreviewFrame>) {
     let (tx, rx) = channel::<PreviewReq>();
     let (out_tx, out_rx) = channel::<PreviewFrame>();
@@ -28,6 +37,7 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
         let mut player: Option<Player> = None;
         let mut loaded: Option<String> = None;
         while let Ok(mut req) = rx.recv() {
+            log(&format!("req secs={} path={}", req.secs, req.path));
             // Keep only the newest request.
             while let Ok(newer) = rx.try_recv() {
                 req = newer;
@@ -42,10 +52,11 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
                         p.set_prop("demuxer-max-back-bytes", "4MiB");
                         player = Some(p);
                     }
-                    Err(_) => return,
+                    Err(e) => { log(&format!("player err {e:?}")); return; }
                 }
             }
             let p = player.as_mut().unwrap();
+            log("player ok");
             if loaded.as_deref() != Some(req.path.as_str()) {
                 let start = format!("start={:.3}", req.secs.max(0.0));
                 p.cmd(&["loadfile", &req.path, "replace", "-1", &start]);
@@ -70,6 +81,7 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
+            log(&format!("duration={} time={} frame={}", p.prop_f64("duration"), p.prop_f64("time-pos"), frame.is_some()));
             if let Some((w, h, pixels)) = frame {
                 let _ = out_tx.send(PreviewFrame {
                     path: req.path,

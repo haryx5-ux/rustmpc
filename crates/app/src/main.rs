@@ -122,6 +122,7 @@ pub struct App {
     preview_tx: Option<Sender<preview::PreviewReq>>,
     preview_rx: Option<Receiver<preview::PreviewFrame>>,
     preview_frame: Option<preview::PreviewFrame>,
+    preview_visible: bool,
     preview_req_at: Instant,
     preview_req_secs: f64,
     preview_wnd: HWND,
@@ -3482,7 +3483,7 @@ impl App {
         let want_top = true;
         let want_bottom = !self.idle;
         let want_popup = self.popup.is_some();
-        let want_popup2 = self.pl_menu.is_some();
+        let want_popup2 = self.pl_menu.is_some() || self.preview_visible;
         unsafe {
             if (IsWindowVisible(self.top_wnd) != 0) != want_top {
                 ShowWindow(self.top_wnd, if want_top { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -3939,6 +3940,7 @@ impl App {
                     }
                 }
             }
+            self.preview_visible = preview_painted;
             if self.pl_menu.is_none() && !preview_painted {
                 unsafe { ShowWindow(self.popup2_wnd, SW_HIDE) };
             }
@@ -5851,6 +5853,7 @@ fn main() {
             preview_tx: None,
             preview_rx: None,
             preview_frame: None,
+            preview_visible: false,
             preview_req_at: Instant::now(),
             preview_req_secs: -1.0,
             preview_wnd: std::ptr::null_mut(),
