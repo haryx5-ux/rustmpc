@@ -1,5 +1,6 @@
 # Build output
 /target/
+/target-*/
 **/*.rs.bk
 
 # Local-only working material (not part of the product)

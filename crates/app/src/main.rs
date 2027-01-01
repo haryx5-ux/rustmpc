@@ -2,20 +2,25 @@
 // Stage 3: libmpv (wid/D3D11/d3d11va) + native Direct2D overlay strips.
 #![windows_subsystem = "windows"]
 
+mod library;
 mod overlay;
 mod playlist;
 mod settings;
 mod ui;
 mod win;
 
+use library::{Library, ScanResult};
 use overlay::Overlay;
 use playlist::Item;
 use rustmpc_engine::{Event, HwMode, MediaInfo, Player};
 use settings::Settings;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Instant;
-use ui::{Action, Control, Layout, Panel, Popup, PopupModel, RowKind, Snapshot};
+use ui::{Action, Control, Layout, LibHit, LibView, Panel, Popup, PopupModel, RowKind, Snapshot};
 use win::*;
 
 static APP: AtomicPtr<App> = AtomicPtr::new(std::ptr::null_mut());
@@ -130,6 +135,28 @@ pub struct App {
     selftest: bool,
     selftest_step: usize,
     st_muted0: bool,
+    // Stage 3 library.
+    library: Library,
+    lib_view: Vec<usize>,
+    lib_tab: u8,
+    lib_query: String,
+    lib_search_focus: bool,
+    lib_selected: Option<usize>,
+    lib_hover: Option<LibHit>,
+    lib_scroll: f32,
+    lib_scanning: bool,
+    lib_scan_rx: Option<Receiver<ScanResult>>,
+    lib_thumb_tx: Option<Sender<(u64, PathBuf)>>,
+    lib_thumb_rx: Option<Receiver<(u64, Option<(u32, u32, Arc<Vec<u8>>)>)>>,
+    lib_thumbs: ui::ThumbMap,
+    lib_thumb_pending: HashSet<u64>,
+    pending_resume: Option<f64>,
+    current_path: Option<PathBuf>,
+    idle_library_hover: bool,
+    suppress_video_click_until: Option<Instant>,
+    st_lib_folders: Vec<PathBuf>,
+    st_lib_entries: Vec<library::Entry>,
+    st_wheel_pos: f64,
 }
 
 impl App {
@@ -322,8 +349,12 @@ impl App {
         if skipped > 0 {
             self.toast(format!("Skipped {skipped} missing file(s)"));
         }
+        if self.current_path.as_deref() != Some(self.playlist[idx].path.as_path()) {
+            self.save_resume();
+        }
         self.index = idx;
         let item = self.playlist[idx].clone();
+        self.current_path = Some(item.path.clone());
         self.idle = false;
         self.load_time = Instant::now();
         self.info = MediaInfo::default();
@@ -331,6 +362,11 @@ impl App {
         self.pending_subtitle = item.subtitle.clone().filter(|s| s.exists());
         unsafe { ShowWindow(self.video_wnd, SW_SHOW) };
         self.player_mut().load_file(&item.path.to_string_lossy());
+        if let Some(e) = self.library.entry_mut(&item.path) {
+            e.last_played = library::now_secs();
+            e.play_count += 1;
+            self.library.save();
+        }
         if let Some(parent) = item.path.parent() {
             self.settings.last_folder = parent.to_string_lossy().into_owned();
         }
@@ -451,6 +487,14 @@ impl App {
     /// END_FILE event and from tick polling eof-reached (keep-open=yes
     /// suppresses END_FILE, so polling is the reliable path).
     fn advance_eof(&mut self) {
+        if let Some(path) = self.current_path.clone() {
+            if let Some(e) = self.library.entry_mut(&path) {
+                if e.resume_secs != 0.0 {
+                    e.resume_secs = 0.0;
+                    self.library.save();
+                }
+            }
+        }
         if self.repeat_mode == 3 && self.playlist.len() > 1 {
             self.index = self.random_index();
             self.play_current();
@@ -472,6 +516,7 @@ impl App {
     }
 
     fn go_idle(&mut self) {
+        self.save_resume();
         self.idle = true;
         self.popup = None;
         self.popup_view = None;
@@ -563,9 +608,11 @@ impl App {
                 }
             }
             Action::Stop => {
+                self.save_resume();
                 self.player().stop();
                 self.go_idle();
             }
+            Action::ToggleLibrary => self.toggle_library(),
             Action::Prev => self.prev(),
             Action::Next => self.next(),
             Action::SeekAbs(t) => {
@@ -637,7 +684,10 @@ impl App {
                 }
                 self.layout();
             },
-            Action::Close => unsafe { PostQuitMessage(0) },
+            Action::Close => {
+                self.save_resume();
+                unsafe { PostQuitMessage(0) }
+            }
             Action::SetHwMode(mode) => {
                 self.player_mut().set_hw_mode(mode);
                 self.settings.hwdec = mode.as_str().into();
@@ -810,6 +860,375 @@ impl App {
         }
         self.needs_repaint = true;
         self.flush();
+    }
+
+    // ── Library (Stage 3) ─────────────────────────────────────────────────
+
+    fn lib_surface_rect(&self) -> (f32, f32, f32, f32) {
+        let scale = self.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+        let w_log = if self.last_cw > 0 { self.last_cw as f32 / scale } else { self.w_log };
+        let ch_log = if self.last_ch > 0 { self.last_ch as f32 / scale } else { 720.0 };
+        let bottom = if self.idle { 12.0 } else { ui::BOTTOM_H + 8.0 };
+        (12.0, 42.0, (w_log - 24.0).max(320.0), (ch_log - 42.0 - bottom).max(240.0))
+    }
+
+    fn lib_view_ref(&self) -> LibView<'_> {
+        LibView {
+            entries: &self.library.entries,
+            view: &self.lib_view,
+            folders: &self.library.folders,
+            tab: self.lib_tab,
+            query: &self.lib_query,
+            search_focus: self.lib_search_focus,
+            grid: self.settings.library_grid,
+            sort: self.settings.library_sort,
+            selected: self.lib_selected,
+            hover: self.lib_hover,
+            scroll: self.lib_scroll,
+            scanning: self.lib_scanning,
+            thumbs: &self.lib_thumbs,
+            current: if self.idle { None } else { self.playlist.get(self.index).map(|i| i.path.as_path()) },
+        }
+    }
+
+    fn lib_refresh_view(&mut self) {
+        self.lib_view = self.library.view_indices(self.lib_tab, &self.lib_query, self.settings.library_sort);
+        if self.lib_view.is_empty() {
+            self.lib_selected = None;
+        } else {
+            let sel = self.lib_selected.unwrap_or(0).min(self.lib_view.len() - 1);
+            self.lib_selected = Some(sel);
+        }
+        let rect = self.lib_surface_rect();
+        let max = {
+            let view = self.lib_view_ref();
+            ui::lib_scroll_max(&view, rect.2, rect.3)
+        };
+        self.lib_scroll = self.lib_scroll.clamp(0.0, max);
+    }
+
+    fn toggle_library(&mut self) {
+        if self.popup == Some(Popup::Library) {
+            self.close_popup();
+        } else {
+            self.close_pl_menu();
+            self.popup = Some(Popup::Library);
+            self.lib_hover = None;
+            self.lib_refresh_view();
+            if !self.idle {
+                if let Some(cur) = self.playlist.get(self.index).map(|i| i.path.clone()) {
+                    if let Some(pos) = self.lib_view.iter().position(|&i| self.library.entries[i].path == cur) {
+                        self.lib_selected = Some(pos);
+                    }
+                }
+            }
+            if !self.library.folders.is_empty() && self.library.entries.is_empty() && !self.lib_scanning {
+                self.lib_start_scan();
+            }
+            self.show_controls();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn lib_start_scan(&mut self) {
+        if self.lib_scanning || self.library.folders.is_empty() {
+            return;
+        }
+        self.lib_scanning = true;
+        self.st_log(format!("LIB scan start folders={}", self.library.folders.len()));
+        let folders = self.library.folders.clone();
+        let (tx, rx) = channel();
+        self.lib_scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(library::scan(&folders));
+        });
+        self.needs_repaint = true;
+    }
+
+    fn lib_ensure_thumb_worker(&mut self) {
+        if self.lib_thumb_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = channel::<(u64, PathBuf)>();
+        let (res_tx, res_rx) = channel();
+        self.lib_thumb_tx = Some(req_tx);
+        self.lib_thumb_rx = Some(res_rx);
+        std::thread::spawn(move || {
+            while let Ok((key, path)) = req_rx.recv() {
+                let cache = library::thumb_cache_path(key);
+                let mut image: Option<(u32, u32, Arc<Vec<u8>>)> = None;
+                if let Ok(bytes) = std::fs::read(&cache) {
+                    if bytes.len() > 8 {
+                        let pw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        let ph = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                        if pw > 0 && ph > 0 && bytes.len() == 8 + (pw * ph * 4) as usize {
+                            image = Some((pw, ph, Arc::new(bytes[8..].to_vec())));
+                        }
+                    }
+                }
+                if image.is_none() {
+                    if let Some((pw, ph, pixels)) = shell_thumbnail(&path.to_string_lossy(), 320, 180) {
+                        if let Some(dir) = cache.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let mut out = Vec::with_capacity(8 + pixels.len());
+                        out.extend_from_slice(&pw.to_le_bytes());
+                        out.extend_from_slice(&ph.to_le_bytes());
+                        out.extend_from_slice(&pixels);
+                        let _ = std::fs::write(&cache, out);
+                        image = Some((pw, ph, Arc::new(pixels)));
+                    }
+                }
+                if res_tx.send((key, image)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Queue shell thumbnails for the cards currently on screen only.
+    fn lib_request_thumbs(&mut self) {
+        if self.popup != Some(Popup::Library) {
+            return;
+        }
+        let rect = self.lib_surface_rect();
+        let keys: Vec<(u64, PathBuf)> = {
+            let view = self.lib_view_ref();
+            ui::lib_visible_positions(&view, rect.2, rect.3)
+                .iter()
+                .filter_map(|&pos| view.view.get(pos).and_then(|&i| view.entries.get(i)))
+                .map(|e| (library::thumb_key(e), e.path.clone()))
+                .filter(|(k, _)| !self.lib_thumbs.contains_key(k) && !self.lib_thumb_pending.contains(k))
+                .collect()
+        };
+        if keys.is_empty() {
+            return;
+        }
+        self.lib_ensure_thumb_worker();
+        if let Some(tx) = &self.lib_thumb_tx {
+            for (key, path) in keys {
+                self.lib_thumb_pending.insert(key);
+                let _ = tx.send((key, path));
+            }
+        }
+    }
+
+    /// Drain scan + thumbnail workers. Called from the 100 ms tick.
+    fn lib_poll(&mut self) {
+        if let Some(rx) = &self.lib_scan_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.lib_scan_rx = None;
+                    self.lib_scanning = false;
+                    self.st_log(format!("LIB scan done found={} ok_folders={}", result.entries.len(), result.ok_folders.len()));
+                    self.library.merge_scan(result);
+                    self.library.save();
+                    self.lib_refresh_view();
+                    self.toast(format!("Library: {} items", self.library.entries.len()));
+                    self.needs_repaint = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lib_scan_rx = None;
+                    self.lib_scanning = false;
+                    self.needs_repaint = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let mut got_thumb = false;
+        if let Some(rx) = &self.lib_thumb_rx {
+            while let Ok((key, image)) = rx.try_recv() {
+                self.lib_thumb_pending.remove(&key);
+                if self.lib_thumbs.len() >= 192 {
+                    self.lib_thumbs.clear();
+                }
+                self.lib_thumbs.insert(key, image);
+                got_thumb = true;
+            }
+        }
+        if got_thumb && self.popup == Some(Popup::Library) {
+            self.needs_repaint = true;
+        }
+    }
+
+    fn lib_play(&mut self, pos: usize) {
+        let Some(&idx) = self.lib_view.get(pos) else { return };
+        let Some(entry) = self.library.entries.get(idx).cloned() else { return };
+        if !self.idle && self.current_path.as_deref() == Some(entry.path.as_path()) {
+            self.close_popup();
+            self.needs_repaint = true;
+            self.flush();
+            return;
+        }
+        // Playlist = the current library view, so Next/Prev walk the
+        // library (Up Next) in the order on screen.
+        self.playlist = self
+            .lib_view
+            .iter()
+            .filter_map(|&i| self.library.entries.get(i))
+            .map(|e| Item { path: e.path.clone(), subtitle: None, duration_ms: e.duration_ms })
+            .collect();
+        self.index = pos.min(self.playlist.len().saturating_sub(1));
+        self.playlist_name = match self.lib_tab {
+            1 => "Favorites".into(),
+            2 => "Continue".into(),
+            _ => "Library".into(),
+        };
+        self.playlist_path = None;
+        self.sync_selection();
+        self.select_only(self.index);
+        self.lib_selected = Some(pos);
+        self.pending_resume = if entry.in_progress() { Some(entry.resume_secs) } else { None };
+        self.suppress_video_click_until = Some(Instant::now() + std::time::Duration::from_millis(450));
+        self.close_popup();
+        self.play_current();
+    }
+
+    fn lib_toggle_favorite(&mut self, pos: usize) {
+        let Some(&idx) = self.lib_view.get(pos) else { return };
+        if let Some(e) = self.library.entries.get_mut(idx) {
+            e.favorite = !e.favorite;
+        }
+        self.library.save();
+        if self.lib_tab == 1 {
+            self.lib_refresh_view();
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn lib_add_folder(&mut self) {
+        self.needs_repaint = true;
+        self.flush();
+        if let Some(folder) = open_folder_dialog(self.main_wnd) {
+            if self.library.add_folder(PathBuf::from(&folder)) {
+                self.library.save();
+                self.lib_refresh_view();
+                self.lib_start_scan();
+                self.toast("Scanning folder\u{2026}".into());
+            } else {
+                self.toast("Folder already in library".into());
+            }
+        }
+        self.popup = Some(Popup::Library);
+        self.lib_refresh_view();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn lib_handle_hit(&mut self, hit: LibHit) {
+        if hit != LibHit::Search {
+            self.lib_search_focus = false;
+        }
+        match hit {
+            LibHit::Close => self.close_popup(),
+            LibHit::AddFolder | LibHit::EmptyAdd => self.lib_add_folder(),
+            LibHit::Rescan => {
+                self.lib_start_scan();
+                if self.library.folders.is_empty() {
+                    self.toast("Add a folder first".into());
+                }
+            }
+            LibHit::ToggleGrid => {
+                self.settings.library_grid = !self.settings.library_grid;
+                self.settings.save();
+                self.lib_refresh_view();
+            }
+            LibHit::CycleSort => {
+                self.settings.library_sort = (self.settings.library_sort + 1) % 5;
+                self.settings.save();
+                self.lib_scroll = 0.0;
+                self.lib_refresh_view();
+            }
+            LibHit::Tab(tab) => {
+                self.lib_tab = tab;
+                self.lib_scroll = 0.0;
+                self.lib_selected = Some(0);
+                self.lib_refresh_view();
+            }
+            LibHit::Search => self.lib_search_focus = true,
+            LibHit::FolderChip(i) => {
+                if let Some(folder) = self.library.folders.get(i) {
+                    self.lib_query = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    self.lib_tab = 0;
+                    self.lib_scroll = 0.0;
+                    self.lib_refresh_view();
+                }
+            }
+            LibHit::FolderRemove(i) => {
+                if let Some(folder) = self.library.folders.get(i).cloned() {
+                    self.library.remove_folder(&folder);
+                    self.library.save();
+                    self.lib_refresh_view();
+                    self.toast("Folder removed from library (files untouched)".into());
+                }
+            }
+            LibHit::Card(pos) => {
+                self.lib_selected = Some(pos);
+                self.lib_play(pos);
+            }
+            LibHit::Star(pos) => self.lib_toggle_favorite(pos),
+        }
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn lib_right_click(&mut self, lx: f32, ly: f32) {
+        let rect = self.lib_surface_rect();
+        let hit = {
+            let view = self.lib_view_ref();
+            ui::lib_hit(&view, rect.2, rect.3, lx, ly)
+        };
+        match hit {
+            Some(LibHit::Card(pos)) | Some(LibHit::Star(pos)) => self.lib_toggle_favorite(pos),
+            _ => {}
+        }
+    }
+
+    fn lib_move_selection(&mut self, delta: i32) {
+        if self.lib_view.is_empty() {
+            return;
+        }
+        let cur = self.lib_selected.unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, self.lib_view.len() as i32 - 1) as usize;
+        self.lib_selected = Some(next);
+        let rect = self.lib_surface_rect();
+        let scroll = {
+            let view = self.lib_view_ref();
+            ui::lib_scroll_to_show(&view, rect.2, rect.3, next)
+        };
+        self.lib_scroll = scroll;
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    /// Persist the resume point of the file currently loaded, if it is
+    /// in the library. Near the end counts as finished.
+    fn save_resume(&mut self) {
+        let Some(path) = self.current_path.clone() else { return };
+        if self.idle {
+            return;
+        }
+        let pos = self.player().position();
+        let dur = self.player().duration();
+        let mut changed = false;
+        if let Some(e) = self.library.entry_mut(&path) {
+            let next = if dur > 0.0 && pos >= dur - 20.0 {
+                0.0
+            } else if pos >= 5.0 {
+                pos
+            } else {
+                e.resume_secs
+            };
+            if (next - e.resume_secs).abs() > 4.0 || (next == 0.0 && e.resume_secs != 0.0) {
+                e.resume_secs = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.library.save();
+        }
     }
 
     fn select_only(&mut self, i: usize) {
@@ -1073,6 +1492,37 @@ impl App {
         let v = (self.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
         self.handle_action(Action::SetVolume(v));
     }
+    /// WM_CHAR: search-box typing while the library is open.
+    fn handle_char(&mut self, c: char) -> bool {
+        if self.popup != Some(Popup::Library) || !self.lib_search_focus {
+            return false;
+        }
+        match c {
+            '\u{8}' => {
+                self.lib_query.pop();
+            }
+            '\r' | '\n' => {
+                if let Some(pos) = self.lib_selected.or(if self.lib_view.is_empty() { None } else { Some(0) }) {
+                    self.lib_play(pos);
+                }
+                return true;
+            }
+            '\u{1b}' => return true,
+            c if !c.is_control() => {
+                if self.lib_query.chars().count() < 120 {
+                    self.lib_query.push(c);
+                }
+            }
+            _ => return true,
+        }
+        self.lib_scroll = 0.0;
+        self.lib_selected = Some(0);
+        self.lib_refresh_view();
+        self.needs_repaint = true;
+        self.flush();
+        true
+    }
+
     fn handle_key(&mut self, vk: usize, ctrl: bool, shift: bool) -> bool {
         // Context menu over the panel: Escape closes just the menu.
         if self.pl_menu.is_some() && vk == VK_ESCAPE {
@@ -1081,6 +1531,65 @@ impl App {
             self.needs_repaint = true;
             self.flush();
             return true;
+        }
+        if ctrl && vk == 0x4C {
+            self.toggle_library();
+            return true;
+        }
+        if self.popup == Some(Popup::Library) {
+            let rect = self.lib_surface_rect();
+            let cols = {
+                let view = self.lib_view_ref();
+                ui::lib_cols(&view, rect.2).max(1) as i32
+            };
+            let handled = match vk {
+                VK_ESCAPE => {
+                    if self.lib_search_focus && !self.lib_query.is_empty() {
+                        self.lib_query.clear();
+                        self.lib_scroll = 0.0;
+                        self.lib_refresh_view();
+                    } else if self.lib_search_focus {
+                        self.lib_search_focus = false;
+                    } else {
+                        self.close_popup();
+                    }
+                    true
+                }
+                VK_RETURN => {
+                    if let Some(pos) = self.lib_selected.or(if self.lib_view.is_empty() { None } else { Some(0) }) {
+                        self.lib_play(pos);
+                    }
+                    true
+                }
+                VK_LEFT => { self.lib_move_selection(-1); true }
+                VK_RIGHT => { self.lib_move_selection(1); true }
+                VK_UP => { self.lib_move_selection(-cols); true }
+                VK_DOWN => { self.lib_move_selection(cols); true }
+                VK_PRIOR => { self.lib_move_selection(-cols * 3); true }
+                VK_NEXT => { self.lib_move_selection(cols * 3); true }
+                VK_HOME => { self.lib_move_selection(-(self.lib_view.len() as i32)); true }
+                VK_END => { self.lib_move_selection(self.lib_view.len() as i32); true }
+                0x46 if !self.lib_search_focus => {
+                    if let Some(pos) = self.lib_selected {
+                        self.lib_toggle_favorite(pos);
+                    }
+                    true
+                }
+                0x47 if !self.lib_search_focus => {
+                    self.lib_handle_hit(LibHit::ToggleGrid);
+                    true
+                }
+                // While typing in search, characters arrive via WM_CHAR;
+                // swallow shortcut keys so "q"/space/F don't fire.
+                _ if self.lib_search_focus => true,
+                _ => false,
+            };
+            if handled {
+                self.show_controls();
+                self.needs_repaint = true;
+                self.flush();
+                return true;
+            }
         }
         let pl_open = matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps)) || self.pl_menu.is_some();
         if ctrl && vk == 0x37 {
@@ -1578,6 +2087,19 @@ impl App {
     }
 
     fn popup_mouse_move(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
+            let rect = self.lib_surface_rect();
+            let hit = {
+                let view = self.lib_view_ref();
+                ui::lib_hit(&view, rect.2, rect.3, lx, ly)
+            };
+            if hit != self.lib_hover {
+                self.lib_hover = hit;
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         let h = if self.pl_menu_view.is_some() {
             self.pl_menu_hit(lx, ly)
         } else {
@@ -1590,6 +2112,10 @@ impl App {
     }
 
     fn popup_mouse_leave(&mut self) {
+        if self.lib_hover.take().is_some() {
+            self.needs_repaint = true;
+            self.flush();
+        }
         if self.pressed.is_none() {
             let had = self.hover.is_some();
             self.set_hover(None);
@@ -1604,6 +2130,22 @@ impl App {
         unsafe {
             SetForegroundWindow(self.main_wnd);
             SetFocus(self.main_wnd);
+        }
+        if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
+            let rect = self.lib_surface_rect();
+            let hit = {
+                let view = self.lib_view_ref();
+                ui::lib_hit(&view, rect.2, rect.3, lx, ly)
+            };
+            match hit {
+                Some(hit) => self.lib_handle_hit(hit),
+                None => {
+                    self.lib_search_focus = false;
+                    self.needs_repaint = true;
+                    self.flush();
+                }
+            }
+            return;
         }
         // Context menu over the playlist panel: press a row, never
         // touch the panel's own selection.
@@ -1652,6 +2194,9 @@ impl App {
     }
 
     fn popup_lbutton_up(&mut self, lx: f32, ly: f32) {
+        if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
+            return;
+        }
         unsafe { ReleaseCapture() };
         let p = self.pressed.take();
         if self.press_strip == 4 {
@@ -1696,7 +2241,8 @@ impl App {
             return;
         }
         self.handle_action(action.clone());
-        let keep_open = matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps))
+        let keep_open = self.popup == Some(Popup::Library)
+            || matches!(self.popup, Some(Popup::Playlist) | Some(Popup::PlaylistMenu) | Some(Popup::PlaylistSort) | Some(Popup::PlaylistOptions) | Some(Popup::PlaylistProps))
             || (matches!(self.popup, Some(Popup::Panel(_)) | Some(Popup::Menu) | Some(Popup::SubMenu(_)))
                 && matches!(
                     &action,
@@ -1751,6 +2297,19 @@ impl App {
     }
 
     fn popup_wheel(&mut self, delta_lines: f32) {
+        if self.popup == Some(Popup::Library) && self.pl_menu.is_none() {
+            let rect = self.lib_surface_rect();
+            let max = {
+                let view = self.lib_view_ref();
+                ui::lib_scroll_max(&view, rect.2, rect.3)
+            };
+            if max > 0.0 {
+                self.lib_scroll = (self.lib_scroll - delta_lines * 84.0).clamp(0.0, max);
+                self.needs_repaint = true;
+                self.flush();
+            }
+            return;
+        }
         if self.pl_menu.is_some() {
             let max = self.pl_menu_view.as_ref().map_or(0.0, |v| v.scroll_max);
             if max > 0.0 {
@@ -1870,6 +2429,8 @@ impl App {
             let skip_secs = self.skip.filter(|(_, t)| t.elapsed().as_secs_f32() < 1.5).map(|(s, _)| s);
             let music = self.is_music();
 
+            self.lib_request_thumbs();
+            let lib_rect = self.lib_surface_rect();
             let snap = Snapshot {
                 idle: self.idle,
                 paused,
@@ -1918,6 +2479,26 @@ impl App {
                 pl_show_durations: self.pl_show_durations,
                 pl_hide_missing: self.pl_hide_missing,
                 pl_props: self.pl_props,
+                lib: if self.popup == Some(Popup::Library) {
+                    Some(LibView {
+                        entries: &self.library.entries,
+                        view: &self.lib_view,
+                        folders: &self.library.folders,
+                        tab: self.lib_tab,
+                        query: &self.lib_query,
+                        search_focus: self.lib_search_focus,
+                        grid: self.settings.library_grid,
+                        sort: self.settings.library_sort,
+                        selected: self.lib_selected,
+                        hover: self.lib_hover,
+                        scroll: self.lib_scroll,
+                        scanning: self.lib_scanning,
+                        thumbs: &self.lib_thumbs,
+                        current: if self.idle { None } else { self.playlist.get(self.index).map(|i| i.path.as_path()) },
+                    })
+                } else {
+                    None
+                },
             };
 
             let Some(overlay) = self.overlay.as_mut() else { return };
@@ -1936,7 +2517,25 @@ impl App {
             self.layout = new_layout;
 
             let mut new_view: Option<PopupView> = None;
-            if let Some(popup) = self.popup {
+            if self.popup == Some(Popup::Library) {
+                let rect = lib_rect;
+                let px = origin.x + (rect.0 * scale).round() as i32;
+                let py = origin.y + (rect.1 * scale).round() as i32;
+                overlay.paint_popup(px, py, rect.2, rect.3, scale, |g, ww, hh| {
+                    if let Some(lib) = &snap.lib {
+                        ui::draw_library(g, ww, hh, lib);
+                    }
+                });
+                new_view = Some(PopupView {
+                    model: PopupModel { width: 0.0, rows: Vec::new() },
+                    content_h: rect.3,
+                    scroll_max: 0.0,
+                    x: rect.0,
+                    y: rect.1,
+                    w: rect.2,
+                    h: rect.3,
+                });
+            } else if let Some(popup) = self.popup {
                 let model = ui::popup_model(popup, &snap);
                 let full_h = model.height();
                 let ww = model.width + 2.0 * ui::PAD;
@@ -1945,6 +2544,7 @@ impl App {
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
                     Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
+                    Popup::Library => (ch_log - 16.0).max(120.0), // handled above
                 };
                 let content_h = full_h.min(avail);
                 let wh = content_h + 2.0 * ui::PAD;
@@ -1952,12 +2552,14 @@ impl App {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
                     Popup::Panel(_) | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
+                    Popup::Library => 12.0,
                 };
                 let y_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Playlist | Popup::PlaylistProps => 42.0,
                     Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
+                    Popup::Library => 42.0,
                 };
                 let scroll = self.scroll.min((full_h - content_h).max(0.0));
                 let px = origin.x + (x_log * scale).round() as i32;
@@ -2079,6 +2681,32 @@ impl App {
                 }
                 self.scroll = 0.0;
                 self.last_mouse_move = Instant::now();
+            }
+            "library" => {
+                if self.popup != Some(Popup::Library) {
+                    self.toggle_library();
+                }
+            }
+            "library-list" => {
+                self.settings.library_grid = false;
+                if self.popup != Some(Popup::Library) {
+                    self.toggle_library();
+                }
+                self.lib_refresh_view();
+            }
+            "library-fav" => {
+                self.lib_tab = 1;
+                if self.popup != Some(Popup::Library) {
+                    self.toggle_library();
+                }
+                self.lib_refresh_view();
+            }
+            "library-continue" => {
+                self.lib_tab = 2;
+                if self.popup != Some(Popup::Library) {
+                    self.toggle_library();
+                }
+                self.lib_refresh_view();
             }
             "hover-menu" => {
                 self.hover = Some(Control::Menu);
@@ -2380,17 +3008,105 @@ impl App {
                 let ok = self.pl_selected.iter().all(|s| *s);
                 self.st_log(format!("ST34 pl_select_all {}", if ok { "PASS" } else { "FAIL" }));
                 if let Some(lay) = self.layout.clone() {
-                    let pos0 = self.player().position();
+                    // Wheel seek applies async while paused; checked
+                    // at the start of the next step (ST35).
+                    self.st_wheel_pos = self.player().position();
                     self.strip_wheel(2, lay.seek_l + 20.0, lay.seek_y, 1.0);
-                    let pos1 = self.player().position();
-                    let ok = (pos1 - pos0 - self.settings.scroll_seek_secs).abs() < 2.0;
-                    self.st_log(format!("ST35 scroll_seek pos {pos0:.1}->{pos1:.1} {}", if ok { "PASS" } else { "FAIL" }));
                     let vol0 = self.player().volume();
                     self.strip_wheel(2, lay.row.mute, lay.row_y, 1.0);
                     let vol1 = self.player().volume();
                     let ok = (vol1 - vol0 - 5.0).abs() < 0.6 || vol0 >= 125.0;
                     self.st_log(format!("ST36 scroll_volume vol {vol0:.0}->{vol1:.0} {}", if ok { "PASS" } else { "FAIL" }));
                 }
+            }
+            34 => {
+                let pos1 = self.player().position();
+                let ok = (pos1 - self.st_wheel_pos - self.settings.scroll_seek_secs).abs() < 2.0;
+                self.st_log(format!("ST35 scroll_seek pos {:.1}->{pos1:.1} {}", self.st_wheel_pos, if ok { "PASS" } else { "FAIL" }));
+                // Library: swap in synthetic entries from the playlist,
+                // restore the real library at the end.
+                self.st_lib_folders = self.library.folders.clone();
+                self.st_lib_entries = self.library.entries.clone();
+                let resume = if dur > 90.0 { dur * 0.5 } else { 10.0 };
+                let mut seen: Vec<PathBuf> = Vec::new();
+                self.library.entries = self
+                    .playlist
+                    .iter()
+                    .filter(|item| {
+                        if seen.contains(&item.path) {
+                            false
+                        } else {
+                            seen.push(item.path.clone());
+                            true
+                        }
+                    })
+                    .enumerate()
+                    .map(|(i, item)| library::Entry {
+                        path: item.path.clone(),
+                        size: 0,
+                        mtime: 0,
+                        duration_ms: if dur > 0.0 { Some((dur * 1000.0) as u64) } else { None },
+                        favorite: false,
+                        resume_secs: if i == 0 { resume } else { 0.0 },
+                        last_played: if i == 0 { library::now_secs() } else { 0 },
+                        play_count: 0,
+                    })
+                    .collect();
+                self.library.folders = self.library.entries.first().and_then(|e| e.path.parent().map(|p| p.to_path_buf())).into_iter().collect();
+                self.lib_tab = 0;
+                self.lib_query.clear();
+                self.settings.library_sort = 0;
+                self.settings.library_grid = true;
+                self.lib_refresh_view();
+                self.handle_key(0x4C, true, false); // Ctrl+L
+                let ok = self.popup == Some(Popup::Library) && self.lib_view.len() == self.library.entries.len() && !self.lib_view.is_empty();
+                self.st_log(format!("ST37 lib_open view={} {}", self.lib_view.len(), if ok { "PASS" } else { "FAIL" }));
+            }
+            35 => {
+                self.lib_search_focus = true;
+                let q: String = self.library.entries.first().map(|e| e.title().chars().take(3).collect::<String>().to_lowercase()).unwrap_or_default();
+                for c in q.chars() {
+                    self.handle_char(c);
+                }
+                let ok = !self.lib_view.is_empty()
+                    && self.lib_view.iter().all(|&i| self.library.entries[i].name().to_lowercase().contains(&q));
+                self.st_log(format!("ST38 lib_search q={q} view={} {}", self.lib_view.len(), if ok { "PASS" } else { "FAIL" }));
+                self.handle_key(VK_ESCAPE, false, false); // clears query
+            }
+            36 => {
+                self.lib_search_focus = false;
+                self.lib_selected = Some(0);
+                self.handle_key(0x46, false, false); // F = favorite
+                self.lib_handle_hit(LibHit::Tab(1));
+                let ok = self.lib_view.len() == 1 && self.library.entries[self.lib_view[0]].favorite;
+                self.st_log(format!("ST39 lib_favorite {}", if ok { "PASS" } else { "FAIL" }));
+                self.lib_handle_hit(LibHit::Tab(0));
+            }
+            37 => {
+                let before = self.settings.library_grid;
+                self.handle_key(0x47, false, false); // G = grid/list
+                let flipped = self.settings.library_grid != before;
+                self.handle_key(0x47, false, false);
+                let ok = flipped && self.settings.library_grid == before;
+                self.st_log(format!("ST40 lib_grid_toggle {}", if ok { "PASS" } else { "FAIL" }));
+            }
+            38 => {
+                let pos = self.lib_view.iter().position(|&i| self.library.entries[i].resume_secs > 0.0).unwrap_or(0);
+                let view_len = self.lib_view.len();
+                self.lib_play(pos);
+                let ok = self.popup.is_none() && self.playlist.len() == view_len && self.index == pos;
+                self.st_log(format!("ST41 lib_play_upnext len={} idx={} {}", self.playlist.len(), self.index, if ok { "PASS" } else { "FAIL" }));
+            }
+            39 => {}
+            40 => {
+                let pos = self.player().position();
+                let resume = self.library.entries.iter().map(|e| e.resume_secs).fold(0.0f64, f64::max);
+                let ok = resume <= 0.0 || (pos - resume).abs() < 8.0;
+                self.st_log(format!("ST42 lib_resume pos={pos:.1} resume={resume:.1} {}", if ok { "PASS" } else { "FAIL" }));
+                self.library.folders = std::mem::take(&mut self.st_lib_folders);
+                self.library.entries = std::mem::take(&mut self.st_lib_entries);
+                self.library.save();
+                self.lib_refresh_view();
                 self.st_log("ST_DONE".into());
                 unsafe { PostQuitMessage(0) };
             }
@@ -2463,7 +3179,8 @@ impl App {
             let (cw, ch) = (rc.w().max(1), rc.h().max(1));
             let hdc = GetDC(self.main_wnd);
             let hover = self.idle_open_hover;
-            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_idle(g, w, h, hover));
+            let hover_lib = self.idle_library_hover;
+            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_idle(g, w, h, hover, hover_lib));
             ReleaseDC(self.main_wnd, hdc);
         }
     }
@@ -2472,6 +3189,10 @@ impl App {
 
     fn tick(&mut self) {
         self.tick_count += 1;
+        self.lib_poll();
+        if self.tick_count % 50 == 0 && !self.idle && !self.player().paused() {
+            self.save_resume();
+        }
         // mpv events
         let events = self.player().poll_events();
         for ev in events {
@@ -2485,6 +3206,25 @@ impl App {
                     if dur > 0.0 {
                         if let Some(item) = self.playlist.get_mut(self.index) {
                             item.duration_ms = Some((dur * 1000.0) as u64);
+                        }
+                        if let Some(path) = self.current_path.clone() {
+                            let mut changed = false;
+                            if let Some(e) = self.library.entry_mut(&path) {
+                                let ms = (dur * 1000.0) as u64;
+                                if e.duration_ms != Some(ms) {
+                                    e.duration_ms = Some(ms);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                self.library.save();
+                            }
+                        }
+                    }
+                    if let Some(resume) = self.pending_resume.take() {
+                        if dur <= 0.0 || resume < dur - 20.0 {
+                            self.player().seek_abs(resume);
+                            self.toast(format!("Resumed at {}", ui::fmt_time(resume)));
                         }
                     }
                     self.info = self.player().media_info();
@@ -2728,8 +3468,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let h = app.last_ch as f32 / scale;
                 let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
                 let hov = lx >= bx && lx < bx + bw && ly >= by && ly < by + bh;
-                if hov != app.idle_open_hover {
+                let (lx2, ly2, lw, lh) = ui::idle_library_rect(w, h);
+                let hov_lib = lx >= lx2 && lx < lx2 + lw && ly >= ly2 && ly < ly2 + lh;
+                if hov != app.idle_open_hover || hov_lib != app.idle_library_hover {
                     app.idle_open_hover = hov;
+                    app.idle_library_hover = hov_lib;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 0
@@ -2745,8 +3488,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let w = app.last_cw as f32 / scale;
                 let h = app.last_ch as f32 / scale;
                 let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
+                let (lx2, ly2, lw, lh) = ui::idle_library_rect(w, h);
                 if lx >= bx && lx < bx + bw && ly >= by && ly < by + bh {
                     app.handle_action(Action::OpenFile);
+                } else if lx >= lx2 && lx < lx2 + lw && ly >= ly2 && ly < ly2 + lh {
+                    app.handle_action(Action::ToggleLibrary);
                 }
                 0
             } else {
@@ -2756,6 +3502,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             app.tick();
             0
+        }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wp as u32) {
+                if app.handle_char(c) {
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_KEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
@@ -2822,6 +3576,9 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_LBUTTONDOWN => {
             SetFocus(app.main_wnd);
+            if app.suppress_video_click_until.map(|t| Instant::now() < t).unwrap_or(false) {
+                return 0;
+            }
             if app.popup.is_some() {
                 app.close_popup();
                 app.show_controls();
@@ -2837,6 +3594,9 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_LBUTTONDBLCLK => {
+            if app.suppress_video_click_until.map(|t| Instant::now() < t).unwrap_or(false) {
+                return 0;
+            }
             app.pending_single_click = None;
             app.toggle_fullscreen();
             0
@@ -2858,6 +3618,14 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_MOUSEMOVE => chain_video(app, hwnd, msg, wp, lp),
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wp as u32) {
+                if app.handle_char(c) {
+                    return 0;
+                }
+            }
+            chain_video(app, hwnd, msg, wp, lp)
+        }
         WM_KEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
@@ -3061,6 +3829,12 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_RBUTTONDOWN => {
+            if app.popup == Some(Popup::Library) && !is_menu_surface {
+                app.lib_right_click(lx, ly);
+                app.needs_repaint = true;
+                app.flush();
+                return 0;
+            }
             if is_menu_surface {
                 // Right-clicking the context menu itself closes just
                 // the menu; the playlist panel underneath stays open.
@@ -3122,6 +3896,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             app.popup_wheel(wheel_delta(wp));
             0
         }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wp as u32) {
+                if app.handle_char(c) {
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_KEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
@@ -3133,7 +3915,26 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_DROPFILES => {
             let files = dropped_files(lp as *mut std::ffi::c_void);
-            if app.popup == Some(Popup::Playlist) {
+            if app.popup == Some(Popup::Library) {
+                let mut added = false;
+                for f in files {
+                    let p = PathBuf::from(&f);
+                    let folder = if p.is_dir() { Some(p) } else { p.parent().map(|d| d.to_path_buf()) };
+                    if let Some(folder) = folder {
+                        if app.library.add_folder(folder) {
+                            added = true;
+                        }
+                    }
+                }
+                if added {
+                    app.library.save();
+                    app.lib_refresh_view();
+                    app.lib_start_scan();
+                    app.toast("Scanning folder\u{2026}".into());
+                }
+                app.needs_repaint = true;
+                app.flush();
+            } else if app.popup == Some(Popup::Playlist) {
                 let n = app.add_paths(files.into_iter().map(PathBuf::from).collect());
                 app.toast(format!("Added {n} item(s)"));
                 app.popup = Some(Popup::Playlist);
@@ -3476,6 +4277,27 @@ fn main() {
             selftest: cli.selftest,
             selftest_step: 0,
             st_muted0: false,
+            library: Library::load(),
+            lib_view: Vec::new(),
+            lib_tab: 0,
+            lib_query: String::new(),
+            lib_search_focus: false,
+            lib_selected: None,
+            lib_hover: None,
+            lib_scroll: 0.0,
+            lib_scanning: false,
+            lib_scan_rx: None,
+            lib_thumb_tx: None,
+            lib_thumb_rx: None,
+            lib_thumbs: HashMap::new(),
+            lib_thumb_pending: HashSet::new(),
+            pending_resume: None,
+            current_path: None,
+            idle_library_hover: false,
+            suppress_video_click_until: None,
+            st_lib_folders: Vec::new(),
+            st_lib_entries: Vec::new(),
+            st_wheel_pos: 0.0,
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
@@ -3507,6 +4329,7 @@ fn main() {
         if !cli.files.is_empty() {
             app.open_paths(cli.files.clone());
         }
+        app.lib_refresh_view();
         SetTimer(main_wnd, 1, 100, std::ptr::null_mut());
         app.needs_repaint = true;
         app.flush();
@@ -3534,6 +4357,7 @@ fn main() {
                 app.settings.window_h = rc.h();
             }
         }
+        app.save_resume();
         app.settings.volume = app.player().volume();
         app.settings.speed = app.player().speed();
         app.settings.save();

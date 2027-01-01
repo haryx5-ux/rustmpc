@@ -85,6 +85,7 @@ pub struct Gfx<'a> {
     round: &'a ID2D1StrokeStyle,
     dwrite: &'a IDWriteFactory,
     formats: &'a RefCell<HashMap<(i32, i32), IDWriteTextFormat>>,
+    thumbs: &'a RefCell<HashMap<u64, ID2D1Bitmap>>,
     color: Color,
 }
 
@@ -376,6 +377,62 @@ impl<'a> Gfx<'a> {
         let s = self.elide(text, size, weight, max_w);
         self.text(x, cy, &s, size, weight, c, Align::Left);
     }
+
+    /// Draw a premultiplied BGRA thumbnail cover-fitted into the rect.
+    /// The D2D bitmap is cached by `key` (bounded; a full cache is
+    /// dropped and visible thumbs are recreated from the pixel cache).
+    pub fn draw_thumb(&mut self, key: u64, pixels: &[u8], pw: u32, ph: u32, x: f32, y: f32, w: f32, h: f32) {
+        if pw == 0 || ph == 0 || w <= 0.0 || h <= 0.0 || pixels.len() < (pw * ph * 4) as usize {
+            return;
+        }
+        let bmp = {
+            let mut cache = self.thumbs.borrow_mut();
+            if let Some(b) = cache.get(&key) {
+                b.clone()
+            } else {
+                if cache.len() >= 96 {
+                    cache.clear();
+                }
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let created = unsafe {
+                    self.rt.CreateBitmap(
+                        D2D_SIZE_U { width: pw, height: ph },
+                        Some(pixels.as_ptr() as *const std::ffi::c_void),
+                        pw * 4,
+                        &props,
+                    )
+                };
+                match created {
+                    Ok(b) => {
+                        cache.insert(key, b.clone());
+                        b
+                    }
+                    Err(_) => return,
+                }
+            }
+        };
+        // Cover-fit: crop the source to the destination aspect.
+        let (pwf, phf) = (pw as f32, ph as f32);
+        let scale = (w / pwf).max(h / phf);
+        let (sw, sh) = (w / scale, h / scale);
+        let src = D2D_RECT_F {
+            left: (pwf - sw) / 2.0,
+            top: (phf - sh) / 2.0,
+            right: (pwf + sw) / 2.0,
+            bottom: (phf + sh) / 2.0,
+        };
+        let dst = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe {
+            self.rt.DrawBitmap(&bmp, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src));
+        }
+    }
 }
 
 // ── DIB-backed layered strip ──────────────────────────────────────────────────
@@ -480,6 +537,7 @@ pub struct Overlay {
     brush: ID2D1SolidColorBrush,
     round: ID2D1StrokeStyle,
     formats: RefCell<HashMap<(i32, i32), IDWriteTextFormat>>,
+    thumbs: RefCell<HashMap<u64, ID2D1Bitmap>>,
 }
 
 impl Overlay {
@@ -533,6 +591,7 @@ impl Overlay {
                 brush,
                 round,
                 formats: RefCell::new(HashMap::new()),
+                thumbs: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -545,6 +604,7 @@ impl Overlay {
             round: &self.round,
             dwrite: &self.dwrite,
             formats: &self.formats,
+            thumbs: &self.thumbs,
             color: Color::WHITE,
         }
     }
@@ -641,14 +701,14 @@ impl Overlay {
     pub fn paint_popup(&mut self, x: i32, y: i32, w_log: f32, h_log: f32, scale: f32, f: impl FnOnce(&mut Gfx, f32, f32)) {
         // Split the borrow so the helper can take `&self` for the
         // shared render target while the strip is resized/presented.
-        let Self { top: _, bottom: _, popup, popup2: _, rt, factory, dwrite, brush, round, formats, .. } = self;
-        paint_popup_into(popup, rt, factory, dwrite, brush, round, formats, x, y, w_log, h_log, scale, f);
+        let Self { top: _, bottom: _, popup, popup2: _, rt, factory, dwrite, brush, round, formats, thumbs, .. } = self;
+        paint_popup_into(popup, rt, factory, dwrite, brush, round, formats, thumbs, x, y, w_log, h_log, scale, f);
     }
 
     /// Paint the second popup surface (playlist context menu overlay).
     pub fn paint_popup2(&mut self, x: i32, y: i32, w_log: f32, h_log: f32, scale: f32, f: impl FnOnce(&mut Gfx, f32, f32)) {
-        let Self { top: _, bottom: _, popup: _, popup2, rt, factory, dwrite, brush, round, formats, .. } = self;
-        paint_popup_into(popup2, rt, factory, dwrite, brush, round, formats, x, y, w_log, h_log, scale, f);
+        let Self { top: _, bottom: _, popup: _, popup2, rt, factory, dwrite, brush, round, formats, thumbs, .. } = self;
+        paint_popup_into(popup2, rt, factory, dwrite, brush, round, formats, thumbs, x, y, w_log, h_log, scale, f);
     }
 
     /// Paint straight onto a window DC (used for the opaque idle screen).
@@ -702,6 +762,7 @@ fn paint_popup_into(
     brush: &ID2D1SolidColorBrush,
     round: &ID2D1StrokeStyle,
     formats: &RefCell<HashMap<(i32, i32), IDWriteTextFormat>>,
+    thumbs: &RefCell<HashMap<u64, ID2D1Bitmap>>,
     x: i32,
     y: i32,
     w_log: f32,
@@ -725,7 +786,7 @@ fn paint_popup_into(
         rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
     }
     {
-        let mut g = Gfx { rt, factory, brush, round, dwrite, formats, color: Color::WHITE };
+        let mut g = Gfx { rt, factory, brush, round, dwrite, formats, thumbs, color: Color::WHITE };
         f(&mut g, wl, hl);
     }
     let _ = unsafe { rt.EndDraw(None, None) };

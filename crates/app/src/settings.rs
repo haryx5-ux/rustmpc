@@ -18,6 +18,8 @@ pub struct Settings {
     pub libmpv_path: String,
     pub last_folder: String,
     pub scroll_seek_secs: f64,
+    pub library_grid: bool,
+    pub library_sort: u8,
 }
 
 impl Default for Settings {
@@ -37,6 +39,8 @@ impl Default for Settings {
             libmpv_path: String::new(),
             last_folder: String::new(),
             scroll_seek_secs: 10.0,
+            library_grid: true,
+            library_sort: 0,
         }
     }
 }
@@ -77,6 +81,8 @@ impl Settings {
                 "libmpv_path" => s.libmpv_path = v.into(),
                 "last_folder" => s.last_folder = v.into(),
                 "scroll_seek_secs" => s.scroll_seek_secs = v.parse().unwrap_or(10.0),
+                "library_grid" => s.library_grid = v == "yes",
+                "library_sort" => s.library_sort = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -87,7 +93,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -102,6 +108,8 @@ impl Settings {
             self.libmpv_path,
             self.last_folder,
             self.scroll_seek_secs,
+            if self.library_grid { "yes" } else { "no" },
+            self.library_sort,
         );
         let _ = std::fs::write(settings_path(), text);
     }

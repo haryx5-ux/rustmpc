@@ -30,6 +30,11 @@ RustMPC rebuilds that formula in Rust:
 - Full playlist panel: multi-select, shuffle, sort, copy/paste (files or text),
   move, remove, add containing folder, item properties, save thumbnail
 - Repeat button cycles: off / repeat playlist / repeat one / shuffle
+- **Library** (Ctrl+L): picked-folder scan with a cached index (nothing is
+  scanned until you add a folder), grid/list with shell thumbnails, search,
+  favorites, Continue tab with resume positions, sort by name / newest /
+  recently played / duration / size. Playing from the library queues the
+  current view, so Next/Prev walk it in order
 - MPC-style right-click menu with submenus (Play, Playlist, Audio, Subtitles,
   Chapters, Speed, View)
 - Subtitle/audio track + delay, chapters, aspect ratio, rotate, mirror,
@@ -66,7 +71,6 @@ SHA-256, and packages the zip.
 
 ## Roadmap
 
-- Library: picked-folder scan, grid/list, search, resume position
 - Music mode
 - Single-instance, file associations, mini-player
 - YouTube/online links and picture viewer (later phases)

@@ -8,8 +8,12 @@
 //! the strip being painted; all hit-testing lives here too so drawing and
 //! clicking can never drift apart.
 
+use crate::library::{ext_of, fmt_size, thumb_key, Entry as LibEntry};
 use crate::overlay::{Align, Color, Gfx, W_REG, W_SEMI};
 use crate::playlist::Item as PlItemData;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use crate::win::reg_dword;
 use rustmpc_engine::{HwMode, MediaInfo};
 
@@ -70,6 +74,7 @@ pub enum Action {
     BackToMenu,
     CycleScrollSeek,
     OpenFolder,
+    ToggleLibrary,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,6 +96,7 @@ pub enum Popup {
     PlaylistSort,
     PlaylistOptions,
     PlaylistProps,
+    Library,
 }
 
 /// Interactive elements of the overlay.
@@ -163,6 +169,7 @@ pub struct Snapshot<'a> {
     pub pl_show_durations: bool,
     pub pl_hide_missing: bool,
     pub pl_props: Option<usize>,
+    pub lib: Option<LibView<'a>>,
 }
 
 // ── Layout constants (logical px) ─────────────────────────────────────────────
@@ -1317,6 +1324,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows: vec![
                 item("Open file\u{2026}", "Ctrl+O", false, Action::OpenFile),
                 item("Open folder\u{2026}", "", false, Action::OpenFolder),
+                item("Library", "Ctrl+L", false, Action::ToggleLibrary),
                 RowKind::Sep,
                 item("Play", "\u{203a}", false, Action::OpenSub(0)),
                 item("Playlist", "\u{203a}", false, Action::OpenSub(1)),
@@ -1521,6 +1529,8 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             ],
         },
         Popup::PlaylistProps => props_model(snap),
+        // Library is drawn/hit-tested by draw_library/lib_hit, not rows.
+        Popup::Library => PopupModel { width: 0.0, rows: Vec::new() },
     }
 }
 
@@ -1697,53 +1707,29 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
 pub fn idle_open_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
     let bw = 196.0;
     let bh = 44.0;
-    let cx = w / 2.0;
+    let cx = w / 2.0 - 86.0;
     let cy = h * 0.36 + 168.0;
     (cx - bw / 2.0, cy - bh / 2.0, bw, bh)
 }
 
-/// RustMPC logo, drawn natively (matches assets/rustmpc.ico): dark tile,
-/// amber loop arc, film-strip bar + rust-orange play triangle.
-pub fn draw_logo(g: &mut Gfx, cx: f32, cy: f32, size: f32) {
-    let u = size / 1024.0;
-    let x = cx - size / 2.0;
-    let y = cy - size / 2.0;
-    g.fill_rect(x, y, size, size, Color::rgb(24, 28, 38), 190.0 * u);
-    g.stroke_rect(x, y, size, size, 190.0 * u, Color::rgba(255, 255, 255, 28), 2.0);
-    // Amber loop arc (polyline approximation).
-    let amber = Color::rgb(245, 166, 35);
-    let mut pts: Vec<(f32, f32)> = Vec::new();
-    let r = 307.0 * u;
-    let mut a = 115.0f32;
-    while a <= 425.0 {
-        let rad = a.to_radians();
-        pts.push((cx + r * rad.cos(), cy + r * rad.sin()));
-        a += 6.0;
-    }
-    g.polyline(&pts, amber, 26.0 * u);
-    let orange = Color::rgb(224, 92, 32);
-    // Film bar + play triangle.
-    g.fill_rect(x + 300.0 * u, y + 300.0 * u, 62.0 * u, 424.0 * u, orange, 0.0);
-    g.fill_poly(
-        &[
-            (x + 392.0 * u, y + 300.0 * u),
-            (x + 392.0 * u, y + 724.0 * u),
-            (x + 748.0 * u, y + 512.0 * u),
-        ],
-        orange,
-    );
-    // Film perforations.
-    let hole = Color::rgb(16, 19, 26);
-    for i in 0..9 {
-        let hy = y + (330.0 + i as f32 * 42.0) * u;
-        g.fill_rect(x + 316.0 * u, hy, 30.0 * u, 20.0 * u, hole, 0.0);
-        if i < 8 {
-            g.fill_rect(x + 408.0 * u, hy, 30.0 * u, 20.0 * u, hole, 0.0);
-        }
-    }
+/// Rect of the "Library" button beside Open file on the idle screen.
+pub fn idle_library_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let bw = 160.0;
+    let bh = 44.0;
+    let cx = w / 2.0 + 104.0;
+    let cy = h * 0.36 + 168.0;
+    (cx - bw / 2.0, cy - bh / 2.0, bw, bh)
 }
 
-pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool) {
+/// RustMPC logo (matches assets/rustmpc.ico): dark rounded tile, light
+/// play triangle with a film-strip curve. Embedded as premultiplied BGRA
+/// generated from assets/logo-source.jpg by assets/generate-icon.ps1.
+pub fn draw_logo(g: &mut Gfx, cx: f32, cy: f32, size: f32) {
+    static LOGO: &[u8] = include_bytes!("../assets/logo-256.bgra");
+    g.draw_thumb(u64::MAX, LOGO, 256, 256, cx - size / 2.0, cy - size / 2.0, size, size);
+}
+
+pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool, hover_library: bool) {
     let accent = accent();
     g.fill_rect(0.0, 0.0, w, h, Color::rgb(11, 13, 18), 0.0);
     // Soft accent glow.
@@ -1763,5 +1749,486 @@ pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool) {
         g.fill_rect(bx, by, bw, bh, white_a(26), 10.0);
     }
     g.text(bx + bw / 2.0, by + bh / 2.0, "Open file\u{2026}", 15.5, W_SEMI, Color::WHITE, Align::Center);
-    g.text(w / 2.0, by + bh + 32.0, "or drag & drop media anywhere", 13.0, W_REG, Color::rgb(130, 132, 140), Align::Center);
+    let (lx, ly, lw, lh) = idle_library_rect(w, h);
+    g.fill_rect(lx, ly, lw, lh, white_a(if hover_library { 26 } else { 14 }), 10.0);
+    g.stroke_rect(lx, ly, lw, lh, 10.0, white_a(36), 1.0);
+    g.text(lx + lw / 2.0, ly + lh / 2.0, "Library", 15.5, W_SEMI, Color::WHITE, Align::Center);
+    g.text(w / 2.0, by + bh + 32.0, "or drag & drop media anywhere  \u{b7}  Ctrl+L library", 13.0, W_REG, Color::rgb(130, 132, 140), Align::Center);
+}
+
+// ── Library (Stage 3) ─────────────────────────────────────────────────────────
+// Full-surface view on the popup window: header (search, tabs, actions),
+// folder chips, then a scrolling grid of cards or a list. Drawing and
+// hit-testing share the same rect helpers so they cannot drift apart.
+
+/// Thumbnail pixel cache: key -> image, or None = shell has no image.
+pub type ThumbMap = HashMap<u64, Option<(u32, u32, Arc<Vec<u8>>)>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LibHit {
+    Close,
+    AddFolder,
+    Rescan,
+    ToggleGrid,
+    CycleSort,
+    Tab(u8),
+    Search,
+    FolderChip(usize),
+    FolderRemove(usize),
+    Card(usize),
+    Star(usize),
+    EmptyAdd,
+}
+
+pub struct LibView<'a> {
+    pub entries: &'a [LibEntry],
+    /// Filtered/sorted entry indices currently shown.
+    pub view: &'a [usize],
+    pub folders: &'a [PathBuf],
+    pub tab: u8,
+    pub query: &'a str,
+    pub search_focus: bool,
+    pub grid: bool,
+    pub sort: u8,
+    /// Selected position within `view`.
+    pub selected: Option<usize>,
+    pub hover: Option<LibHit>,
+    pub scroll: f32,
+    pub scanning: bool,
+    pub thumbs: &'a ThumbMap,
+    pub current: Option<&'a Path>,
+}
+
+const LIB_GAP: f32 = 14.0;
+const SORT_LABELS: [&str; 5] = ["Name", "Newest", "Recently played", "Duration", "Size"];
+
+fn lib_inner(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (PAD + 16.0, PAD + 12.0, (w - 2.0 * PAD - 32.0).max(200.0), (h - 2.0 * PAD - 24.0).max(160.0))
+}
+
+fn chip_w(name: &str) -> f32 {
+    (name.chars().count() as f32 * 7.0 + 46.0).clamp(88.0, 232.0)
+}
+
+fn folder_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+fn lib_header_rects(lib: &LibView, w: f32, h: f32) -> Vec<(LibHit, f32, f32, f32, f32)> {
+    let (ix, iy, iw, _ih) = lib_inner(w, h);
+    let mut rects = Vec::new();
+    // Row 1: search + close on the right.
+    let search_w = 264.0f32.min((iw - 220.0).max(140.0));
+    rects.push((LibHit::Close, ix + iw - 36.0, iy, 36.0, 36.0));
+    rects.push((LibHit::Search, ix + iw - 44.0 - search_w, iy + 1.0, search_w, 34.0));
+    // Row 2: tabs left, actions right.
+    let y2 = iy + 46.0;
+    let mut x = ix;
+    for (tab, tw) in [(0u8, 72.0f32), (1, 112.0), (2, 112.0)] {
+        rects.push((LibHit::Tab(tab), x, y2, tw, 34.0));
+        x += tw + 6.0;
+    }
+    let mut rx = ix + iw;
+    for (hit, bw) in [(LibHit::CycleSort, 168.0f32), (LibHit::ToggleGrid, 92.0), (LibHit::Rescan, 84.0), (LibHit::AddFolder, 122.0)] {
+        rx -= bw;
+        rects.push((hit, rx, y2, bw, 34.0));
+        rx -= 8.0;
+    }
+    // Folder chips row.
+    if !lib.folders.is_empty() {
+        let y3 = iy + 88.0;
+        let mut cx = ix;
+        for (i, folder) in lib.folders.iter().enumerate() {
+            let cw = chip_w(&folder_label(folder));
+            if cx + cw > ix + iw {
+                break;
+            }
+            rects.push((LibHit::FolderChip(i), cx, y3, cw, 28.0));
+            rects.push((LibHit::FolderRemove(i), cx + cw - 26.0, y3, 26.0, 28.0));
+            cx += cw + 8.0;
+        }
+    }
+    rects
+}
+
+fn lib_content_top(lib: &LibView, h: f32) -> f32 {
+    let (_ix, iy, _iw, _ih) = lib_inner(0.0, h);
+    iy + 88.0 + if lib.folders.is_empty() { 0.0 } else { 36.0 }
+}
+
+fn lib_grid_metrics(lib: &LibView, w: f32) -> (usize, f32, f32, f32) {
+    let (_ix, _iy, iw, _ih) = lib_inner(w, 0.0);
+    if !lib.grid {
+        return (1, iw, 40.0, 52.0);
+    }
+    let cols = (((iw + LIB_GAP) / (204.0 + LIB_GAP)).floor() as usize).max(1);
+    let card_w = (iw - (cols - 1) as f32 * LIB_GAP) / cols as f32;
+    let thumb_h = (card_w - 12.0) * 9.0 / 16.0;
+    (cols, card_w, thumb_h, thumb_h + 62.0)
+}
+
+pub fn lib_cols(lib: &LibView, w: f32) -> usize {
+    lib_grid_metrics(lib, w).0
+}
+
+fn lib_total_h(lib: &LibView, w: f32) -> f32 {
+    let (cols, _cw, _th, card_h) = lib_grid_metrics(lib, w);
+    let rows = lib.view.len().div_ceil(cols.max(1));
+    if rows == 0 {
+        0.0
+    } else {
+        rows as f32 * card_h + (rows - 1) as f32 * LIB_GAP
+    }
+}
+
+pub fn lib_scroll_max(lib: &LibView, w: f32, h: f32) -> f32 {
+    let (_ix, iy, _iw, ih) = lib_inner(w, h);
+    let viewport = (iy + ih - lib_content_top(lib, h)).max(60.0);
+    (lib_total_h(lib, w) - viewport).max(0.0)
+}
+
+fn lib_card_rect(lib: &LibView, w: f32, h: f32, pos: usize) -> (f32, f32, f32, f32) {
+    let (ix, _iy, _iw, _ih) = lib_inner(w, h);
+    let (cols, card_w, _th, card_h) = lib_grid_metrics(lib, w);
+    let col = pos % cols;
+    let row = pos / cols;
+    (
+        ix + col as f32 * (card_w + LIB_GAP),
+        lib_content_top(lib, h) + row as f32 * (card_h + LIB_GAP) - lib.scroll,
+        card_w,
+        card_h,
+    )
+}
+
+fn lib_star_rect(lib: &LibView, card: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    if lib.grid {
+        (card.0 + card.2 - 38.0, card.1 + 8.0, 30.0, 30.0)
+    } else {
+        (card.0 + card.2 - 42.0, card.1 + 11.0, 30.0, 30.0)
+    }
+}
+
+fn in_rect(lx: f32, ly: f32, r: (f32, f32, f32, f32)) -> bool {
+    lx >= r.0 && lx < r.0 + r.2 && ly >= r.1 && ly < r.1 + r.3
+}
+
+fn lib_empty_add_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (w / 2.0 - 96.0, h / 2.0 + 44.0, 192.0, 42.0)
+}
+
+pub fn lib_hit(lib: &LibView, w: f32, h: f32, lx: f32, ly: f32) -> Option<LibHit> {
+    // Header first; later rects (folder remove) win over earlier ones.
+    for (hit, x, y, rw, rh) in lib_header_rects(lib, w, h).into_iter().rev() {
+        if in_rect(lx, ly, (x, y, rw, rh)) {
+            return Some(hit);
+        }
+    }
+    if lib.folders.is_empty() && in_rect(lx, ly, lib_empty_add_rect(w, h)) {
+        return Some(LibHit::EmptyAdd);
+    }
+    let top = lib_content_top(lib, h);
+    let (_ix, iy, _iw, ih) = lib_inner(w, h);
+    if ly < top || ly > iy + ih {
+        return None;
+    }
+    for pos in 0..lib.view.len() {
+        let card = lib_card_rect(lib, w, h, pos);
+        if card.1 + card.3 < top || card.1 > iy + ih {
+            continue;
+        }
+        if in_rect(lx, ly, lib_star_rect(lib, card)) {
+            return Some(LibHit::Star(pos));
+        }
+        if in_rect(lx, ly, card) {
+            return Some(LibHit::Card(pos));
+        }
+    }
+    None
+}
+
+/// View positions whose cards intersect the viewport (thumbnail requests).
+pub fn lib_visible_positions(lib: &LibView, w: f32, h: f32) -> Vec<usize> {
+    let top = lib_content_top(lib, h);
+    let (_ix, iy, _iw, ih) = lib_inner(w, h);
+    (0..lib.view.len())
+        .filter(|&pos| {
+            let card = lib_card_rect(lib, w, h, pos);
+            card.1 + card.3 >= top && card.1 <= iy + ih
+        })
+        .collect()
+}
+
+/// Scroll offset that brings `pos` into the viewport (keyboard nav).
+pub fn lib_scroll_to_show(lib: &LibView, w: f32, h: f32, pos: usize) -> f32 {
+    let top = lib_content_top(lib, h);
+    let (_ix, iy, _iw, ih) = lib_inner(w, h);
+    let bottom = iy + ih;
+    let card = lib_card_rect(lib, w, h, pos);
+    let mut scroll = lib.scroll;
+    if card.1 < top {
+        scroll -= top - card.1;
+    } else if card.1 + card.3 > bottom {
+        scroll += card.1 + card.3 - bottom;
+    }
+    scroll.clamp(0.0, lib_scroll_max(lib, w, h))
+}
+
+fn star_points(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let rad = if i % 2 == 0 { r } else { r * 0.45 };
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        pts.push((cx + rad * a.cos(), cy + rad * a.sin()));
+    }
+    pts
+}
+
+fn lib_button(g: &mut Gfx, r: (f32, f32, f32, f32), label: &str, active: bool, hover: bool, accent: Color) {
+    let bg = if active {
+        Color::rgba(accent.r, accent.g, accent.b, 235)
+    } else if hover {
+        white_a(22)
+    } else {
+        white_a(11)
+    };
+    g.fill_rect(r.0, r.1, r.2, r.3, bg, 8.0);
+    if !active {
+        g.stroke_rect(r.0, r.1, r.2, r.3, 8.0, white_a(26), 1.0);
+    }
+    let col = if active { Color::WHITE } else { PANEL_TEXT };
+    g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, label, 12.5, if active { W_SEMI } else { W_REG }, col, Align::Center);
+}
+
+fn badge(g: &mut Gfx, right: f32, bottom: f32, text: &str) {
+    let tw = g.text_w(text, 11.0, W_SEMI) + 12.0;
+    g.fill_rect(right - tw, bottom - 20.0, tw, 20.0, Color::black(168), 5.0);
+    g.text(right - tw / 2.0, bottom - 10.0, text, 11.0, W_SEMI, Color::WHITE, Align::Center);
+}
+
+fn draw_thumb_or_placeholder(g: &mut Gfx, lib: &LibView, e: &LibEntry, x: f32, y: f32, w: f32, h: f32) {
+    g.fill_rect(x, y, w, h, Color::rgb(22, 26, 36), 7.0);
+    let key = thumb_key(e);
+    match lib.thumbs.get(&key) {
+        Some(Some((pw, ph, pixels))) => {
+            g.push_clip(x, y, w, h);
+            g.draw_thumb(key, pixels, *pw, *ph, x, y, w, h);
+            g.pop_clip();
+        }
+        _ => {
+            if e.audio() {
+                g.text(x + w / 2.0, y + h / 2.0, "\u{266a}", (h * 0.42).clamp(16.0, 34.0), W_REG, Color::rgb(150, 156, 170), Align::Center);
+            } else {
+                draw_logo(g, x + w / 2.0, y + h / 2.0, (h * 0.72).clamp(24.0, 64.0));
+            }
+        }
+    }
+    // Extension badge, top-left.
+    let ext = ext_of(&e.path).to_ascii_uppercase();
+    if !ext.is_empty() {
+        let tw = g.text_w(&ext, 10.0, W_SEMI) + 10.0;
+        g.fill_rect(x + 6.0, y + 6.0, tw, 17.0, Color::black(150), 4.0);
+        g.text(x + 6.0 + tw / 2.0, y + 14.5, &ext, 10.0, W_SEMI, Color::rgb(220, 224, 232), Align::Center);
+    }
+    if let Some(d) = e.duration_ms {
+        badge(g, x + w - 6.0, y + h - 6.0, &fmt_time(d as f64 / 1000.0));
+    }
+    if let Some(p) = e.progress() {
+        if p > 0.005 {
+            g.fill_rect(x, y + h - 3.0, w, 3.0, white_a(70), 0.0);
+            g.fill_rect(x, y + h - 3.0, w * p, 3.0, accent(), 0.0);
+        }
+    }
+}
+
+fn draw_star(g: &mut Gfx, lib: &LibView, e: &LibEntry, card: (f32, f32, f32, f32), pos: usize) {
+    let r = lib_star_rect(lib, card);
+    let (cx, cy) = (r.0 + 15.0, r.1 + 15.0);
+    let hover = lib.hover == Some(LibHit::Star(pos));
+    if e.favorite || hover {
+        g.fill_circle(cx, cy, 13.0, Color::black(if hover { 190 } else { 140 }));
+    }
+    let col = if e.favorite {
+        Color::rgb(245, 176, 65)
+    } else if hover {
+        Color::WHITE
+    } else {
+        Color::rgba(255, 255, 255, 120)
+    };
+    g.fill_poly(&star_points(cx, cy, 8.5), col);
+}
+
+fn meta_line(lib: &LibView, e: &LibEntry) -> String {
+    if lib.tab == 2 && e.resume_secs >= 5.0 {
+        let left = e.duration_ms.map(|d| (d as f64 / 1000.0 - e.resume_secs).max(0.0));
+        return match left {
+            Some(l) => format!("Resume at {}  \u{b7}  {} left", fmt_time(e.resume_secs), fmt_time(l)),
+            None => format!("Resume at {}", fmt_time(e.resume_secs)),
+        };
+    }
+    let folder = e.folder_name();
+    if folder.is_empty() {
+        fmt_size(e.size)
+    } else {
+        format!("{folder}  \u{b7}  {}", fmt_size(e.size))
+    }
+}
+
+pub fn draw_library(g: &mut Gfx, w: f32, h: f32, lib: &LibView) {
+    let accent = accent();
+    glass_box(g, PAD, PAD, w - 2.0 * PAD, h - 2.0 * PAD, 12.0, 1.0);
+    let (ix, iy, iw, ih) = lib_inner(w, h);
+    let rects = lib_header_rects(lib, w, h);
+    let rect_of = |hit: LibHit| rects.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
+
+    // Title + counts.
+    g.text(ix, iy + 18.0, "Library", 21.0, W_SEMI, Color::rgb(242, 242, 244), Align::Left);
+    let favs = lib.entries.iter().filter(|e| e.favorite).count();
+    let cont = lib.entries.iter().filter(|e| e.in_progress()).count();
+    let mut count = if lib.view.len() == lib.entries.len() {
+        format!("{} items", lib.entries.len())
+    } else {
+        format!("{} of {} items", lib.view.len(), lib.entries.len())
+    };
+    if lib.scanning {
+        count += "  \u{b7}  Scanning\u{2026}";
+    }
+    g.text(ix + 92.0, iy + 19.0, &count, 12.5, W_REG, PANEL_DIM, Align::Left);
+
+    // Search box.
+    if let Some(r) = rect_of(LibHit::Search) {
+        g.fill_rect(r.0, r.1, r.2, r.3, white_a(12), 8.0);
+        g.stroke_rect(r.0, r.1, r.2, r.3, 8.0, if lib.search_focus { accent } else { white_a(30) }, 1.0);
+        if lib.query.is_empty() {
+            g.text(r.0 + 12.0, r.1 + r.3 / 2.0, "Search library\u{2026}", 13.0, W_REG, PANEL_DIM, Align::Left);
+        } else {
+            let shown = g.elide(lib.query, 13.0, W_REG, r.2 - 24.0);
+            g.text(r.0 + 12.0, r.1 + r.3 / 2.0, &shown, 13.0, W_REG, PANEL_TEXT, Align::Left);
+            if lib.search_focus {
+                let cx = r.0 + 13.0 + g.text_w(&shown, 13.0, W_REG);
+                g.line(cx, r.1 + 8.0, cx, r.1 + r.3 - 8.0, accent, 1.4);
+            }
+        }
+    }
+    if let Some(r) = rect_of(LibHit::Close) {
+        let hover = lib.hover == Some(LibHit::Close);
+        if hover {
+            g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
+        }
+        let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
+        g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+        g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, PANEL_TEXT, 1.6);
+    }
+
+    // Tabs + actions.
+    for (tab, label) in [(0u8, format!("All {}", lib.entries.len())), (1, format!("Favorites {favs}")), (2, format!("Continue {cont}"))] {
+        if let Some(r) = rect_of(LibHit::Tab(tab)) {
+            lib_button(g, r, &label, lib.tab == tab, lib.hover == Some(LibHit::Tab(tab)), accent);
+        }
+    }
+    if let Some(r) = rect_of(LibHit::AddFolder) {
+        lib_button(g, r, "Add folder\u{2026}", false, lib.hover == Some(LibHit::AddFolder), accent);
+    }
+    if let Some(r) = rect_of(LibHit::Rescan) {
+        lib_button(g, r, if lib.scanning { "Scanning" } else { "Rescan" }, false, lib.hover == Some(LibHit::Rescan), accent);
+    }
+    if let Some(r) = rect_of(LibHit::ToggleGrid) {
+        lib_button(g, r, if lib.grid { "List view" } else { "Grid view" }, false, lib.hover == Some(LibHit::ToggleGrid), accent);
+    }
+    if let Some(r) = rect_of(LibHit::CycleSort) {
+        let label = format!("Sort: {}", SORT_LABELS[(lib.sort as usize).min(4)]);
+        lib_button(g, r, &label, false, lib.hover == Some(LibHit::CycleSort), accent);
+    }
+
+    // Folder chips.
+    for (i, folder) in lib.folders.iter().enumerate() {
+        let Some(r) = rect_of(LibHit::FolderChip(i)) else { break };
+        let hover = lib.hover == Some(LibHit::FolderChip(i)) || lib.hover == Some(LibHit::FolderRemove(i));
+        g.fill_rect(r.0, r.1, r.2, r.3, white_a(if hover { 20 } else { 10 }), 14.0);
+        g.stroke_rect(r.0, r.1, r.2, r.3, 14.0, white_a(26), 1.0);
+        g.text_elided(r.0 + 12.0, r.1 + 14.0, r.2 - 42.0, &folder_label(folder), 12.0, W_REG, PANEL_TEXT);
+        let (cx, cy) = (r.0 + r.2 - 13.0, r.1 + 14.0);
+        g.line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, PANEL_DIM, 1.4);
+        g.line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, PANEL_DIM, 1.4);
+    }
+
+    let top = lib_content_top(lib, h);
+    let bottom = iy + ih;
+
+    // Empty states.
+    if lib.view.is_empty() {
+        let cy = (top + bottom) / 2.0;
+        if lib.folders.is_empty() {
+            draw_logo(g, w / 2.0, cy - 84.0, 84.0);
+            g.text(w / 2.0, cy - 18.0, "Your library is empty", 19.0, W_SEMI, PANEL_TEXT, Align::Center);
+            g.text(w / 2.0, cy + 8.0, "Add a folder and RustMPC indexes the media inside it. Nothing is scanned until you pick it.", 13.0, W_REG, PANEL_DIM, Align::Center);
+            let r = lib_empty_add_rect(w, h);
+            let hover = lib.hover == Some(LibHit::EmptyAdd);
+            g.fill_rect(r.0, r.1, r.2, r.3, accent, 10.0);
+            if hover {
+                g.fill_rect(r.0, r.1, r.2, r.3, white_a(26), 10.0);
+            }
+            g.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, "Add folder\u{2026}", 14.5, W_SEMI, Color::WHITE, Align::Center);
+        } else {
+            let msg = if !lib.query.is_empty() {
+                format!("No matches for \u{201c}{}\u{201d}", lib.query)
+            } else if lib.tab == 1 {
+                "No favorites yet \u{2014} tap the star on any item".to_string()
+            } else if lib.tab == 2 {
+                "Nothing in progress \u{2014} resume points appear here".to_string()
+            } else if lib.scanning {
+                "Scanning\u{2026}".to_string()
+            } else {
+                "No media found in the picked folders".to_string()
+            };
+            g.text(w / 2.0, cy, &msg, 14.0, W_REG, PANEL_DIM, Align::Center);
+        }
+        return;
+    }
+
+    // Cards / rows.
+    g.push_clip(ix - 4.0, top - 2.0, iw + 8.0, bottom - top + 4.0);
+    let (_cols, _card_w, thumb_h, _card_h) = lib_grid_metrics(lib, w);
+    for pos in lib_visible_positions(lib, w, h) {
+        let Some(e) = lib.view.get(pos).and_then(|&i| lib.entries.get(i)) else { continue };
+        let card = lib_card_rect(lib, w, h, pos);
+        let hover = lib.hover == Some(LibHit::Card(pos)) || lib.hover == Some(LibHit::Star(pos));
+        let selected = lib.selected == Some(pos);
+        let current = lib.current.map(|p| p == e.path.as_path()).unwrap_or(false);
+        g.fill_rect(card.0, card.1, card.2, card.3, white_a(if hover { 16 } else { 8 }), 10.0);
+        if selected || current {
+            g.stroke_rect(card.0, card.1, card.2, card.3, 10.0, accent, if selected { 1.8 } else { 1.2 });
+        }
+        if lib.grid {
+            draw_thumb_or_placeholder(g, lib, e, card.0 + 6.0, card.1 + 6.0, card.2 - 12.0, thumb_h);
+            if current {
+                badge(g, card.0 + 6.0 + 86.0, card.1 + 6.0 + thumb_h - 6.0, "Now playing");
+            }
+            g.text_elided(card.0 + 10.0, card.1 + 6.0 + thumb_h + 17.0, card.2 - 20.0, &e.title(), 13.0, W_SEMI, PANEL_TEXT);
+            g.text_elided(card.0 + 10.0, card.1 + 6.0 + thumb_h + 38.0, card.2 - 20.0, &meta_line(lib, e), 11.5, W_REG, PANEL_DIM);
+        } else {
+            draw_thumb_or_placeholder(g, lib, e, card.0 + 6.0, card.1 + 6.0, 72.0, 40.0);
+            let tx = card.0 + 90.0;
+            let right_w = 210.0;
+            g.text_elided(tx, card.1 + 18.0, (card.2 - 90.0 - right_w).max(80.0), &e.title(), 13.5, W_SEMI, PANEL_TEXT);
+            g.text_elided(tx, card.1 + 37.0, (card.2 - 90.0 - right_w).max(80.0), &meta_line(lib, e), 11.5, W_REG, PANEL_DIM);
+            if let Some(d) = e.duration_ms {
+                g.text(card.0 + card.2 - 52.0, card.1 + 26.0, &fmt_time(d as f64 / 1000.0), 12.0, W_REG, PANEL_DIM, Align::Right);
+            }
+            if current {
+                g.fill_circle(tx - 8.0, card.1 + 18.0, 3.0, accent);
+            }
+        }
+        draw_star(g, lib, e, card, pos);
+    }
+    g.pop_clip();
+
+    // Scrollbar.
+    let max = lib_scroll_max(lib, w, h);
+    if max > 0.0 {
+        let viewport = bottom - top;
+        let total = lib_total_h(lib, w);
+        let thumb_h = (viewport * viewport / total).clamp(36.0, viewport);
+        let thumb_y = top + (viewport - thumb_h) * (lib.scroll / max).clamp(0.0, 1.0);
+        g.fill_rect(ix + iw + 6.0, thumb_y, 4.0, thumb_h, white_a(70), 2.0);
+    }
 }

@@ -934,5 +934,119 @@ pub fn set_taskbar_overlay(hwnd: HWND, state: i8) {
     }
 }
 
+// -- Shell thumbnails (Stage 3 library) ------------------------------------
+// IShellItemImageFactory: the same thumbnail Explorer shows, so no
+// ffmpeg and no second mpv instance. Returns premultiplied BGRA.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SizeXY {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct GdiBitmap {
+    bm_type: i32,
+    bm_width: i32,
+    bm_height: i32,
+    bm_width_bytes: i32,
+    bm_planes: u16,
+    bm_bits_pixel: u16,
+    bm_bits: *mut c_void,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHCreateItemFromParsingName(path: *const u16, bind: *mut c_void, iid: *const Guid, ppv: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetObjectW(obj: *mut c_void, len: i32, buf: *mut c_void) -> i32;
+    fn GetDIBits(hdc: HDC, bmp: *mut c_void, start: u32, lines: u32, bits: *mut c_void, bmi: *mut BitmapInfo, usage: u32) -> i32;
+}
+
+/// Thumbnail (or album art / icon fallback) for a media file, fitted
+/// inside `max_w` x `max_h`. Safe to call from a worker thread; COM is
+/// initialized per thread on first use. None when the shell has no
+/// image for the file (caller draws a placeholder).
+pub fn shell_thumbnail(path: &str, max_w: i32, max_h: i32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        CoInitializeEx(std::ptr::null_mut(), 2); // COINIT_APARTMENTTHREADED
+        // IID_IShellItemImageFactory
+        let iid = Guid { d1: 0xBCC18B79, d2: 0xBA16, d3: 0x442F, d4: [0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B] };
+        let wide_path = wide(path);
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        let hr = SHCreateItemFromParsingName(wide_path.as_ptr(), std::ptr::null_mut(), &iid, &mut obj);
+        if hr < 0 || obj.is_null() {
+            return None;
+        }
+        let vtbl = *(obj as *const *const usize);
+        // GetImage (index 3), Release (index 2)
+        let get_image: extern "system" fn(*mut c_void, SizeXY, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(3));
+        let release: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        let mut bmp: *mut c_void = std::ptr::null_mut();
+        // SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK first; then any image
+        // (album art / icon) so audio files still get a picture.
+        for flags in [0x8u32 | 0x1, 0x1] {
+            bmp = std::ptr::null_mut();
+            let hr = get_image(obj, SizeXY { cx: max_w, cy: max_h }, flags, &mut bmp);
+            if hr >= 0 && !bmp.is_null() {
+                break;
+            }
+            bmp = std::ptr::null_mut();
+        }
+        release(obj);
+        if bmp.is_null() {
+            return None;
+        }
+        let mut bm: GdiBitmap = std::mem::zeroed();
+        if GetObjectW(bmp, std::mem::size_of::<GdiBitmap>() as i32, &mut bm as *mut GdiBitmap as *mut c_void) == 0 {
+            DeleteObject(bmp);
+            return None;
+        }
+        let (w, h) = (bm.bm_width, bm.bm_height.abs());
+        if !(1..=2048).contains(&w) || !(1..=2048).contains(&h) {
+            DeleteObject(bmp);
+            return None;
+        }
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let mut bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: w,
+                bi_height: -h, // top-down
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let lines = GetDIBits(dc, bmp, 0, h as u32, pixels.as_mut_ptr() as *mut c_void, &mut bmi, 0);
+        DeleteDC(dc);
+        DeleteObject(bmp);
+        if lines == 0 {
+            return None;
+        }
+        // Video thumbnails often come back with a zeroed alpha channel;
+        // treat an all-zero alpha as fully opaque. Icons / album art
+        // carry real premultiplied alpha and are left alone.
+        if pixels.iter().skip(3).step_by(4).all(|a| *a == 0) {
+            for a in pixels.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+        }
+        Some((w as u32, h as u32, pixels))
+    }
+}
+
 
 
