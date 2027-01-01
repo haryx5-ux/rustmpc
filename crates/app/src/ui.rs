@@ -2326,25 +2326,7 @@ pub fn draw_popup(g: &mut Gfx, snap: &Snapshot, model: &PopupModel, content_h: f
     g.pop_clip();
 }
 
-// ── Idle screen ───────────────────────────────────────────────────────────────
-
-/// Rect of the "Open file…" button on the idle screen (logical client coords).
-pub fn idle_open_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let bw = 196.0;
-    let bh = 44.0;
-    let cx = w / 2.0 - 86.0;
-    let cy = h * 0.36 + 168.0;
-    (cx - bw / 2.0, cy - bh / 2.0, bw, bh)
-}
-
-/// Rect of the "Library" button beside Open file on the idle screen.
-pub fn idle_library_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let bw = 160.0;
-    let bh = 44.0;
-    let cx = w / 2.0 + 104.0;
-    let cy = h * 0.36 + 168.0;
-    (cx - bw / 2.0, cy - bh / 2.0, bw, bh)
-}
+// ── Idle splash ───────────────────────────────────────────────────────────────
 
 /// RustMPC logo (matches assets/rustmpc.ico): dark rounded tile, light
 /// play triangle with a film-strip curve. Embedded as premultiplied BGRA
@@ -3308,31 +3290,18 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     }
 }
 
-pub fn draw_idle(g: &mut Gfx, w: f32, h: f32, hover_open: bool, hover_library: bool) {
+/// Splash shown on the main window while idle (behind the Home landing): logo only.
+pub fn draw_idle(g: &mut Gfx, w: f32, h: f32) {
     let accent = accent();
     g.fill_rect(0.0, 0.0, w, h, Color::rgb(11, 13, 18), 0.0);
     // Soft accent glow.
-    let cy = h * 0.36;
+    let cy = h / 2.0;
     for i in (0..16).rev() {
         let r = 46.0 + i as f32 * 13.0;
         let a = (4.0 * (1.0 - i as f32 / 17.0)).max(1.0) as u8;
         g.fill_circle(w / 2.0, cy, r, Color::rgba(accent.r, accent.g, accent.b, a));
     }
-    draw_logo(g, w / 2.0, cy - 30.0, 168.0);
-    g.text(w / 2.0, cy + 92.0, "RustMPC", 44.0, W_SEMI, Color::WHITE, Align::Center);
-    g.text(w / 2.0, cy + 130.0, "Sleek player, MPC-class efficiency", 15.0, W_REG, Color::rgb(160, 160, 166), Align::Center);
-
-    let (bx, by, bw, bh) = idle_open_rect(w, h);
-    g.fill_rect(bx, by, bw, bh, accent, 10.0);
-    if hover_open {
-        g.fill_rect(bx, by, bw, bh, white_a(26), 10.0);
-    }
-    g.text(bx + bw / 2.0, by + bh / 2.0, "Open file\u{2026}", 15.5, W_SEMI, Color::WHITE, Align::Center);
-    let (lx, ly, lw, lh) = idle_library_rect(w, h);
-    g.fill_rect(lx, ly, lw, lh, white_a(if hover_library { 26 } else { 14 }), 10.0);
-    g.stroke_rect(lx, ly, lw, lh, 10.0, white_a(36), 1.0);
-    g.text(lx + lw / 2.0, ly + lh / 2.0, "Library", 15.5, W_SEMI, Color::WHITE, Align::Center);
-    g.text(w / 2.0, by + bh + 32.0, "or drag & drop media anywhere  \u{b7}  Ctrl+L library", 13.0, W_REG, Color::rgb(130, 132, 140), Align::Center);
+    draw_logo(g, w / 2.0, cy, 168.0);
 }
 
 // ── Library (Stage 3) ─────────────────────────────────────────────────────────

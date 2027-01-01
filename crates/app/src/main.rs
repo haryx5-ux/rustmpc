@@ -127,7 +127,6 @@ pub struct App {
     on_top: bool,
     skip: Option<(f64, Instant)>,
     needs_repaint: bool,
-    idle_open_hover: bool,
     last_cw: i32,
     last_ch: i32,
     last_scale: f32,
@@ -162,7 +161,6 @@ pub struct App {
     lib_thumb_pending: HashSet<u64>,
     pending_resume: Option<f64>,
     current_path: Option<PathBuf>,
-    idle_library_hover: bool,
     suppress_video_click_until: Option<Instant>,
     st_lib_folders: Vec<PathBuf>,
     st_lib_entries: Vec<library::Entry>,
@@ -451,6 +449,8 @@ impl App {
             self.flush();
             return;
         }
+        // Dropping media while a popup (e.g. Home landing) is open must reveal the player.
+        self.close_popup();
         self.playlist_name = source_name.unwrap_or_default();
         if let Some(p) = &source_path {
             self.pls_store.record_history(p);
@@ -3980,9 +3980,7 @@ impl App {
             GetClientRect(self.main_wnd, &mut rc);
             let (cw, ch) = (rc.w().max(1), rc.h().max(1));
             let hdc = GetDC(self.main_wnd);
-            let hover = self.idle_open_hover;
-            let hover_lib = self.idle_library_hover;
-            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_idle(g, w, h, hover, hover_lib));
+            overlay.paint_dc(hdc, cw, ch, scale, |g, w, h| ui::draw_idle(g, w, h));
             ReleaseDC(self.main_wnd, hdc);
         }
     }
@@ -4262,46 +4260,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
         }
-        WM_MOUSEMOVE => {
-            if app.idle {
-                let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
-                let lx = lo_word(lp) as f32 / scale;
-                let ly = hi_word(lp) as f32 / scale;
-                let w = app.last_cw as f32 / scale;
-                let h = app.last_ch as f32 / scale;
-                let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
-                let hov = lx >= bx && lx < bx + bw && ly >= by && ly < by + bh;
-                let (lx2, ly2, lw, lh) = ui::idle_library_rect(w, h);
-                let hov_lib = lx >= lx2 && lx < lx2 + lw && ly >= ly2 && ly < ly2 + lh;
-                if hov != app.idle_open_hover || hov_lib != app.idle_library_hover {
-                    app.idle_open_hover = hov;
-                    app.idle_library_hover = hov_lib;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-                0
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        }
-        WM_LBUTTONDOWN => {
-            if app.idle {
-                let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
-                let lx = lo_word(lp) as f32 / scale;
-                let ly = hi_word(lp) as f32 / scale;
-                let w = app.last_cw as f32 / scale;
-                let h = app.last_ch as f32 / scale;
-                let (bx, by, bw, bh) = ui::idle_open_rect(w, h);
-                let (lx2, ly2, lw, lh) = ui::idle_library_rect(w, h);
-                if lx >= bx && lx < bx + bw && ly >= by && ly < by + bh {
-                    app.handle_action(Action::OpenFile);
-                } else if lx >= lx2 && lx < lx2 + lw && ly >= ly2 && ly < ly2 + lh {
-                    app.handle_action(Action::ToggleLibrary);
-                }
-                0
-            } else {
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-        }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN => DefWindowProcW(hwnd, msg, wp, lp),
         WM_TIMER => {
             app.tick();
             0
@@ -4324,7 +4283,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_DROPFILES => {
-            let files = dropped_files(lp as *mut std::ffi::c_void);
+            let files = dropped_files(wp as *mut std::ffi::c_void);
             app.open_paths(files.into_iter().map(PathBuf::from).collect());
             0
         }
@@ -4439,7 +4398,7 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
         }
         WM_DROPFILES => {
-            let files = dropped_files(lp as *mut std::ffi::c_void);
+            let files = dropped_files(wp as *mut std::ffi::c_void);
             app.open_paths(files.into_iter().map(PathBuf::from).collect());
             0
         }
@@ -4586,7 +4545,7 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
         }
         WM_DROPFILES => {
-            let files = dropped_files(lp as *mut std::ffi::c_void);
+            let files = dropped_files(wp as *mut std::ffi::c_void);
             app.open_paths(files.into_iter().map(PathBuf::from).collect());
             0
         }
@@ -4719,7 +4678,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
         }
         WM_DROPFILES => {
-            let files = dropped_files(lp as *mut std::ffi::c_void);
+            let files = dropped_files(wp as *mut std::ffi::c_void);
             if app.popup == Some(Popup::Library) {
                 let mut added = false;
                 for f in files {
@@ -5069,7 +5028,6 @@ fn main() {
             on_top: false,
             skip: None,
             needs_repaint: true,
-            idle_open_hover: false,
             last_cw: 0,
             last_ch: 0,
             last_scale: 0.0,
@@ -5103,7 +5061,6 @@ fn main() {
             lib_thumb_pending: HashSet::new(),
             pending_resume: None,
             current_path: None,
-            idle_library_hover: false,
             suppress_video_click_until: None,
             st_lib_folders: Vec::new(),
             st_lib_entries: Vec::new(),
