@@ -300,8 +300,8 @@ pub const TOP_H: f32 = 64.0;
 pub const TOP_STRIP_H: f32 = 96.0;
 pub const BOTTOM_H: f32 = 168.0;
 pub const SIDE: f32 = 20.0;
-pub const SEEK_FROM_BOTTOM: f32 = 116.0;
-pub const ROW_FROM_BOTTOM: f32 = 59.0;
+pub const SEEK_FROM_BOTTOM: f32 = 132.0;
+pub const ROW_FROM_BOTTOM: f32 = 91.0;
 pub const BTN_BOX: f32 = 28.0;
 pub const BTN_STEP: f32 = 32.0;
 pub const VOL_W: f32 = 90.0;
@@ -1927,8 +1927,7 @@ fn pl_dock_footer_label(hit: PlDockHit) -> &'static str {
 /// changes. Current item gets the accent treatment; missing files dim.
 pub fn draw_pl_dock(g: &mut Gfx, w: f32, h: f32, view: &PlDockView) {
     let accent = accent();
-    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
-    g.line(0.5, 0.0, 0.5, h, white_a(26), 1.0);
+    glass_box(g, 0.0, 0.0, w, h, 18.0, 0.78);
 
     let total = view.items.len();
     let visible = pl_dock_items(view).len();
@@ -2514,8 +2513,7 @@ pub fn pls_hit(view: &PlsView, w: f32, _h: f32, x: f32, y: f32) -> Option<PlsHit
 
 pub fn draw_right_panel(g: &mut Gfx, w: f32, h: f32, view: &PlsView) {
     let accent = accent();
-    glass_box(g, 0.0, 0.0, w, h, 0.0, 1.0);
-    g.line(0.5, 0.0, 0.5, h, white_a(26), 1.0);
+    glass_box(g, 0.0, 0.0, w, h, 18.0, 0.78);
     g.text(16.0, 32.0, "Playlists", 19.0, W_SEMI, PANEL_TEXT, Align::Left);
     let total: usize = view.entries.iter().map(|e| e.items.len()).sum();
     g.text(

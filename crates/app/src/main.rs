@@ -1096,7 +1096,6 @@ impl App {
     fn open_playlists(&mut self) {
         self.pls_refresh();
         self.popup = Some(Popup::Playlists);
-        self.right_dock = true;
         self.layout();
         self.show_controls();
         self.needs_repaint = true;
@@ -2905,7 +2904,8 @@ impl App {
     fn flush(&mut self) {
         // Both right docks (Playlists manager and the current playlist)
         // cut the video area; the playlist dock is wider.
-        let want_dock = matches!(self.popup, Some(Popup::Playlists) | Some(Popup::Playlist));
+        // Right panels are floating overlays now; video is never cut.
+        let want_dock = false;
         if want_dock != self.right_dock {
             self.right_dock = want_dock;
             self.layout();
@@ -3189,9 +3189,14 @@ impl App {
                     h: hh,
                 });
             } else if self.popup == Some(Popup::Playlists) {
-                let (pw, ph) = (ui::RIGHT_DOCK_W.min(w_log), ch_log);
-                let px = origin.x + ((w_log - pw) * scale).round() as i32;
-                overlay.paint_popup(px, origin.y, pw, ph, scale, |g, ww, hh| {
+                // Floating glass overlay: inset from the edges, stops
+                // above the bottom strip so seek/controls/chips stay clear.
+                let bottom = if self.idle { 14.0 } else { ui::BOTTOM_H + 14.0 };
+                let pw = ui::RIGHT_DOCK_W.min((w_log - 28.0).max(200.0));
+                let ph = (ch_log - 56.0 - bottom).max(240.0);
+                let px = origin.x + ((w_log - pw - 14.0) * scale).round() as i32;
+                let py = origin.y + (56.0 * scale).round() as i32;
+                overlay.paint_popup(px, py, pw, ph, scale, |g, ww, hh| {
                     if let Some(pls) = &snap.pls {
                         ui::draw_right_panel(g, ww, hh, pls);
                     }
@@ -3200,17 +3205,20 @@ impl App {
                     model: PopupModel { width: 0.0, rows: Vec::new() },
                     content_h: ph,
                     scroll_max: 0.0,
-                    x: w_log - pw,
-                    y: 0.0,
+                    x: w_log - pw - 14.0,
+                    y: 56.0,
                     w: pw,
                     h: ph,
                 });
             } else if self.popup == Some(Popup::Playlist) {
-                // Docked side panel (mockup right panel): full client height,
-                // anchored at the right edge, video area cut by layout().
-                let (pw, ph) = (ui::PL_DOCK_W.min(w_log), ch_log);
-                let px = origin.x + ((w_log - pw) * scale).round() as i32;
-                overlay.paint_popup(px, origin.y, pw, ph, scale, |g, ww, hh| {
+                // Floating glass overlay (mockup right panel): inset from
+                // the edges, stops above the bottom strip.
+                let bottom = if self.idle { 14.0 } else { ui::BOTTOM_H + 14.0 };
+                let pw = ui::PL_DOCK_W.min((w_log - 28.0).max(200.0));
+                let ph = (ch_log - 56.0 - bottom).max(240.0);
+                let px = origin.x + ((w_log - pw - 14.0) * scale).round() as i32;
+                let py = origin.y + (56.0 * scale).round() as i32;
+                overlay.paint_popup(px, py, pw, ph, scale, |g, ww, hh| {
                     if let Some(dock) = &snap.pl_dock {
                         ui::draw_pl_dock(g, ww, hh, dock);
                     }
@@ -3227,8 +3235,8 @@ impl App {
                     model: PopupModel { width: 0.0, rows: Vec::new() },
                     content_h: ph,
                     scroll_max,
-                    x: w_log - pw,
-                    y: 0.0,
+                    x: w_log - pw - 14.0,
+                    y: 56.0,
                     w: pw,
                     h: ph,
                 });
@@ -3836,7 +3844,7 @@ impl App {
                 self.st_log(format!("ST43 nav_drawer {}", if ok { "PASS" } else { "FAIL" }));
                 self.close_popup();
                 self.nav_activate(NavItem::Playlists);
-                let docked = self.popup == Some(Popup::Playlists) && self.right_dock;
+                let docked = self.popup == Some(Popup::Playlists) && !self.right_dock;
                 if !self.pls_entries.is_empty() {
                     self.pls_activate(PlsHit::Toggle(0));
                 }
