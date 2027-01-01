@@ -3433,6 +3433,19 @@ impl App {
 
     /// Paint dirty strips / popup and sync their visibility.
     fn flush(&mut self) {
+        // Minimized: the strips are separate top-level windows, so
+        // hiding them in layout() is not enough - flush runs on
+        // every tick and would show them again over the desktop.
+        if unsafe { IsIconic(self.main_wnd) } != 0 {
+            unsafe {
+                ShowWindow(self.top_wnd, SW_HIDE);
+                ShowWindow(self.bottom_wnd, SW_HIDE);
+                ShowWindow(self.popup_wnd, SW_HIDE);
+                ShowWindow(self.popup2_wnd, SW_HIDE);
+            }
+            self.needs_repaint = true;
+            return;
+        }
         // The idle splash and the music screen live on the main window.
         if self.needs_repaint && (self.idle || self.is_music()) {
             unsafe { InvalidateRect(self.main_wnd, std::ptr::null(), 0) };

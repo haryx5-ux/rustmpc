@@ -6,7 +6,7 @@
 MPC-class CPU and memory use, a modern glass UI, and playback that works out of
 the box. No ffmpeg to install, nothing to configure: unzip and play.
 
-> Beta (v0.4.0). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+> Beta (v0.5.0). Windows 10/11 x64 only. Expect rough edges; issues welcome.
 
 ## Why
 
@@ -39,8 +39,12 @@ RustMPC rebuilds that formula in Rust:
   favorites, Continue tab with resume positions, sort by name / newest /
   recently played / duration / size. Playing from the library queues the
   current view, so Next/Prev walk it in order
-- MPC-style right-click menu with submenus (Play, Playlist, Audio, Subtitles,
-  Chapters, Speed, View)
+- **MPC-style right-click menu**: File, Play/Pause, Stop, Repeat, Playback
+  Rate, Full Screen, Zoom, Video Frame, Navigate, Favorites, Audio/Subtitle
+  Track, Volume, View, Options, Exit (not-yet-available entries are marked
+  Soon); panels open at the menu position
+- **Seek preview**: hover or drag the seek bar to see the exact frame at
+  that position, decoded by a lazy second instance that costs nothing idle
 - **Subtitle download** (D key or Subtitles menu): searches SubDL and
   SubtitleCat, ranks by language and release-name match, saves the file
   beside your video and selects it. See below for the SubDL API key
