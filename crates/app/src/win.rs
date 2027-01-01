@@ -66,6 +66,13 @@ pub struct MinMaxInfo {
     pub pt_max_track_size: Point,
 }
 
+#[repr(C)]
+pub struct CopyDataStruct {
+    pub dw_data: usize,
+    pub cb_data: u32,
+    pub lp_data: *mut c_void,
+}
+
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_POPUP: u32 = 0x8000_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
@@ -119,6 +126,7 @@ pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DROPFILES: u32 = 0x0233;
+pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_APPCOMMAND: u32 = 0x0319;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 
@@ -203,6 +211,10 @@ extern "system" {
     pub fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i32;
     pub fn SetWindowRgn(hwnd: HWND, rgn: *mut c_void, redraw: i32) -> i32;
     pub fn ValidateRect(hwnd: HWND, rect: *const Rect) -> i32;
+    pub fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
+    pub fn AllowSetForegroundWindow(pid: u32) -> i32;
+    pub fn SendMessageTimeoutW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
+        flags: u32, timeout_ms: u32, result: *mut usize) -> LRESULT;
 }
 
 #[repr(C)]
@@ -227,6 +239,8 @@ extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     pub fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
     pub fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    pub fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    pub fn GetLastError() -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -565,6 +579,81 @@ pub fn register_open_with() {
 /// Undo register_open_with (the --uninstall cleanup).
 pub fn unregister_open_with() {
     reg_delete_tree(r"Software\Classes\Applications\RustMPC.exe");
+}
+
+/// Magic tag for our WM_COPYDATA payload ("RPMC"), so foreign senders are ignored.
+const COPYDATA_MAGIC: usize = 0x5250_4D43;
+
+/// Claim the single-instance mutex for this profile scope. Returns true for
+/// the first instance. The handle is deliberately never closed: the OS
+/// releases it at process exit, which is exactly the lifetime we want.
+/// Fails open (true) if the mutex cannot be created at all.
+pub fn claim_single_instance(scope: &str) -> bool {
+    let name = wide(&format!(r"Local\RustMPC.SingleInstance.{scope}"));
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    // ERROR_ALREADY_EXISTS: another instance of this profile is running.
+    unsafe { GetLastError() != 183 }
+}
+
+/// Hand `paths` to the already-running instance and bring it to the front.
+/// Retries briefly: the first instance may still be starting (window not
+/// created yet, or App not installed yet, which answers 0). Returns false
+/// if no instance accepted the files, so the caller can play them itself.
+pub fn forward_to_existing_instance(paths: &[String]) -> bool {
+    let class = wide("RustMPCMain");
+    let mut payload: Vec<u16> = paths.join("\n").encode_utf16().collect();
+    let cds = CopyDataStruct {
+        dw_data: COPYDATA_MAGIC,
+        cb_data: (payload.len() * 2) as u32,
+        lp_data: payload.as_mut_ptr() as *mut c_void,
+    };
+    for _ in 0..30 {
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+        if !hwnd.is_null() {
+            let mut out: usize = 0;
+            let sent = unsafe {
+                AllowSetForegroundWindow(0xFFFF_FFFF); // ASFW_ANY
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_COPYDATA,
+                    0,
+                    &cds as *const CopyDataStruct as LPARAM,
+                    0x0002, // SMTO_ABORTIFHUNG
+                    3000,
+                    &mut out,
+                )
+            };
+            if sent != 0 && out == 1 {
+                unsafe { SetForegroundWindow(hwnd) };
+                return true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Parse a WM_COPYDATA payload sent by forward_to_existing_instance.
+/// Anything without our magic tag yields no paths.
+pub fn copydata_paths(lp: LPARAM) -> Vec<String> {
+    if lp == 0 {
+        return Vec::new();
+    }
+    let cds = unsafe { &*(lp as *const CopyDataStruct) };
+    if cds.dw_data != COPYDATA_MAGIC || cds.lp_data.is_null() || cds.cb_data < 2 {
+        return Vec::new();
+    }
+    let units = unsafe {
+        std::slice::from_raw_parts(cds.lp_data as *const u16, (cds.cb_data / 2) as usize)
+    };
+    String::from_utf16_lossy(units)
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[link(name = "gdi32")]

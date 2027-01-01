@@ -4408,6 +4408,18 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             app.open_paths(files.into_iter().map(PathBuf::from).collect());
             0
         }
+        WM_COPYDATA => {
+            // A second launch forwarded its files (single instance).
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+            let files = copydata_paths(lp);
+            if !files.is_empty() {
+                app.open_paths(files.into_iter().map(PathBuf::from).collect());
+            }
+            1
+        }
         WM_APPCOMMAND => {
             let cmd = ((lp >> 16) & 0x0fff) as u32;
             match cmd {
@@ -4848,6 +4860,7 @@ struct CliArgs {
     capture_delay_ms: u64,
     debug: Option<String>,
     selftest: bool,
+    new_instance: bool,
 }
 
 fn parse_cli() -> CliArgs {
@@ -4865,6 +4878,7 @@ fn parse_cli() -> CliArgs {
         capture_delay_ms: 3000,
         debug: None,
         selftest: false,
+        new_instance: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -4874,6 +4888,8 @@ fn parse_cli() -> CliArgs {
         }
         if arg == "--selftest" {
             a.selftest = true;
+        } else if arg == "--new-instance" {
+            a.new_instance = true;
         } else if let Some(v) = arg.strip_prefix("--debug=") {
             a.debug = Some(v.into());
         } else if let Some(v) = arg.strip_prefix("--capture=") {
@@ -4905,13 +4921,37 @@ fn parse_cli() -> CliArgs {
     a
 }
 
+/// Stable per-profile scope for the single-instance mutex: FNV-1a over the
+/// config dir, so a test profile never forwards into the real player.
+fn instance_scope() -> String {
+    let dir = settings::config_dir();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.to_string_lossy().to_lowercase().bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--uninstall") {
         unregister_open_with();
         return;
     }
-    register_open_with();
     let cli = parse_cli();
+    // Single instance: a second launch forwards its files to the running
+    // player and exits. Automation flags and --new-instance bypass this.
+    let automation = cli.capture.is_some() || cli.debug.is_some() || cli.selftest;
+    if !cli.new_instance && !automation && !claim_single_instance(&instance_scope()) {
+        let paths: Vec<String> =
+            cli.files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        if forward_to_existing_instance(&paths) {
+            return;
+        }
+        // Running instance unreachable (starting up / closing): fall through
+        // and play here rather than dropping the user's files.
+    }
+    register_open_with();
     let mut settings = Settings::load();
     if let Some(hw) = &cli.hwdec {
         settings.hwdec = hw.clone();
