@@ -38,6 +38,7 @@ pub enum Action {
     ToggleLoop,
     ToggleMirror,
     ToggleOnTop,
+    ToggleMini,
     Screenshot,
     OpenFile,
     Fullscreen,
@@ -119,6 +120,7 @@ pub enum HomeHit {
     OpenPlaylists,
     Settings,
     Music,
+    MiniPlayer,
     Soon(u8),
     Entry(usize),
     Recent(usize),
@@ -276,6 +278,7 @@ pub struct Snapshot<'a> {
     pub rotation: i64,
     pub mirrored: bool,
     pub on_top: bool,
+    pub mini: bool,
     pub audio_delay: f64,
     pub sub_delay: f64,
     pub popup: Option<Popup>,
@@ -1642,6 +1645,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
                 RowKind::Title("View".into()),
                 item("Fullscreen", "F", snap.fullscreen, Action::Fullscreen),
                 item("Always on top", "", snap.on_top, Action::ToggleOnTop),
+                item("Mini player", "Ctrl+M", snap.mini, Action::ToggleMini),
                 RowKind::Sep,
                 item("Mirror", "", snap.mirrored, Action::ToggleMirror),
                 item("Rotate 90\u{b0}", "R", snap.rotation != 0, Action::Rotate),
@@ -2909,7 +2913,7 @@ fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, 
     hits.push((HomeHit::Settings, x + 12.0, y + 52.0, tw, 64.0));
     hits.push((HomeHit::OpenFavorites, x + 24.0 + tw, y + 52.0, tw, 64.0));
     hits.push((HomeHit::Music, x + 12.0, y + 128.0, tw, 64.0));
-    hits.push((HomeHit::Soon(2), x + 24.0 + tw, y + 128.0, tw, 64.0));
+    hits.push((HomeHit::MiniPlayer, x + 24.0 + tw, y + 128.0, tw, 64.0));
     hits
 }
 
@@ -3256,7 +3260,7 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
         (HomeHit::Settings, "Settings", "Player options", false),
         (HomeHit::OpenFavorites, "Favorites", "Starred items", false),
         (HomeHit::Music, "Music", "Music library", false),
-        (HomeHit::Soon(2), "Mini Player", "Compact mode", true),
+        (HomeHit::MiniPlayer, "Mini Player", "Compact mode", false),
     ] {
         if let Some(r) = rect_of(hit) {
             let hover = view.hover == Some(hit);

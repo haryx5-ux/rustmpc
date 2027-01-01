@@ -126,6 +126,9 @@ pub struct App {
     osd: Option<Osd>,
     mirrored: bool,
     on_top: bool,
+    mini: bool,
+    pre_mini_rect: Rect,
+    pre_mini_on_top: bool,
     skip: Option<(f64, Instant)>,
     needs_repaint: bool,
     last_cw: i32,
@@ -319,6 +322,9 @@ impl App {
                 SetWindowPos(self.main_wnd, std::ptr::null_mut(), r.left, r.top, r.w(), r.h(), SWP_NOZORDER | SWP_FRAMECHANGED);
                 self.fullscreen = false;
             } else {
+                if self.mini {
+                    self.toggle_mini();
+                }
                 GetWindowRect(self.main_wnd, &mut self.saved_rect);
                 let mon = monitor_rect(self.main_wnd);
                 SetWindowLongPtrW(self.main_wnd, GWL_STYLE, (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE) as isize);
@@ -326,6 +332,51 @@ impl App {
                 self.fullscreen = true;
             }
         }
+        self.layout();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    /// Mini player: compact 640x360 (logical) always-on-top window.
+    /// Entering saves the current rect and on-top state; leaving restores
+    /// both. The bottom bar is unchanged - 640 wide is where its row
+    /// layout still fits, narrower would collide with the transport.
+    fn toggle_mini(&mut self) {
+        self.close_popup();
+        unsafe {
+            if self.mini {
+                self.mini = false;
+                let r = self.pre_mini_rect;
+                if r.w() > 0 && r.h() > 0 {
+                    SetWindowPos(self.main_wnd, std::ptr::null_mut(), r.left, r.top, r.w(), r.h(), SWP_NOZORDER | SWP_FRAMECHANGED);
+                }
+                self.on_top = self.pre_mini_on_top;
+                self.apply_on_top();
+            } else {
+                if self.fullscreen {
+                    self.toggle_fullscreen();
+                }
+                if IsZoomed(self.main_wnd) != 0 {
+                    ShowWindow(self.main_wnd, SW_RESTORE);
+                }
+                GetWindowRect(self.main_wnd, &mut self.pre_mini_rect);
+                self.pre_mini_on_top = self.on_top;
+                // Set the flag before resizing so WM_GETMINMAXINFO
+                // allows the compact height.
+                self.mini = true;
+                let scale = self.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+                let mw = (640.0 * scale).round() as i32;
+                let mh = (360.0 * scale).round() as i32;
+                let mon = monitor_rect(self.main_wnd);
+                let x = self.pre_mini_rect.left.clamp(mon.left, (mon.right - mw).max(mon.left));
+                let y = self.pre_mini_rect.top.clamp(mon.top, (mon.bottom - mh).max(mon.top));
+                SetWindowPos(self.main_wnd, std::ptr::null_mut(), x, y, mw, mh, SWP_NOZORDER | SWP_FRAMECHANGED);
+                self.on_top = true;
+                self.apply_on_top();
+            }
+        }
+        self.toast(if self.mini { "Mini player".into() } else { "Mini player off".into() });
         self.layout();
         self.show_controls();
         self.needs_repaint = true;
@@ -725,7 +776,9 @@ impl App {
                 ShowWindow(self.main_wnd, SW_MINIMIZE);
             },
             Action::MaximizeToggle => unsafe {
-                if self.fullscreen {
+                if self.mini {
+                    self.toggle_mini();
+                } else if self.fullscreen {
                     self.toggle_fullscreen();
                 } else if IsZoomed(self.main_wnd) != 0 {
                     ShowWindow(self.main_wnd, SW_RESTORE);
@@ -806,6 +859,7 @@ impl App {
                 }
             }
             Action::Fullscreen => self.toggle_fullscreen(),
+            Action::ToggleMini => self.toggle_mini(),
             Action::SubDelay(d) => {
                 let v = self.player().sub_delay() + d;
                 self.player().set_sub_delay(v);
@@ -1258,6 +1312,7 @@ impl App {
             HomeHit::Settings => self.popup = Some(Popup::Panel(Panel::Settings)),
             HomeHit::OpenFavorites => self.open_library_tab(1),
             HomeHit::Music => self.nav_activate(NavItem::Music),
+            HomeHit::MiniPlayer => self.toggle_mini(),
             HomeHit::Soon(_) => self.toast("Coming soon".into()),
             HomeHit::OpenLibrary => self.open_library_tab(0),
             HomeHit::OpenPlaylists => self.open_playlists(),
@@ -1953,6 +2008,10 @@ impl App {
             self.toggle_library();
             return true;
         }
+        if ctrl && vk == 0x4D {
+            self.toggle_mini();
+            return true;
+        }
         // Docked playlist search: Escape leaves the field; arrows move the
         // selection (handled by the pl_open block below, but a focused
         // search field should never fall through to seek keys).
@@ -2145,6 +2204,8 @@ impl App {
                     self.close_popup();
                 } else if self.fullscreen {
                     self.toggle_fullscreen();
+                } else if self.mini {
+                    self.toggle_mini();
                 }
                 true
             }
@@ -3092,6 +3153,7 @@ impl App {
                 rotation: self.player().rotate_deg(),
                 mirrored: self.mirrored,
                 on_top: self.on_top,
+                mini: self.mini,
                 audio_delay,
                 sub_delay,
                 popup: self.popup,
@@ -3951,6 +4013,17 @@ impl App {
                 let hw = self.player().prop("hwdec-current");
                 let ok = chips >= 2 && panel;
                 self.st_log(format!("ST47 info_chips chips={chips} hwdec={hw} {}", if ok { "PASS" } else { "FAIL" }));
+                let mut before = Rect::default();
+                unsafe { GetWindowRect(self.main_wnd, &mut before) };
+                self.toggle_mini();
+                let mut mini_rc = Rect::default();
+                unsafe { GetWindowRect(self.main_wnd, &mut mini_rc) };
+                let mini_ok = self.mini && self.on_top && mini_rc.w() < before.w() && mini_rc.h() < before.h();
+                self.toggle_mini();
+                let mut after = Rect::default();
+                unsafe { GetWindowRect(self.main_wnd, &mut after) };
+                let ok = mini_ok && !self.mini && after.w() == before.w() && after.h() == before.h();
+                self.st_log(format!("ST48 mini {}x{}->{}x{}->{}x{} {}", before.w(), before.h(), mini_rc.w(), mini_rc.h(), after.w(), after.h(), if ok { "PASS" } else { "FAIL" }));
                 self.playlist = saved_playlist;
                 self.index = saved_index;
                 self.library.folders = std::mem::take(&mut self.st_lib_folders);
@@ -4445,7 +4518,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MinMaxInfo);
-            info.pt_min_track_size = Point { x: 640, y: 400 };
+            info.pt_min_track_size = if app.mini {
+                let s = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+                Point { x: (480.0 * s).round() as i32, y: (270.0 * s).round() as i32 }
+            } else {
+                Point { x: 640, y: 400 }
+            };
             0
         }
         WM_ERASEBKGND => 1,
@@ -4862,6 +4940,7 @@ struct CliArgs {
     debug: Option<String>,
     selftest: bool,
     new_instance: bool,
+    mini: bool,
 }
 
 fn parse_cli() -> CliArgs {
@@ -4880,6 +4959,7 @@ fn parse_cli() -> CliArgs {
         debug: None,
         selftest: false,
         new_instance: false,
+        mini: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -4891,6 +4971,8 @@ fn parse_cli() -> CliArgs {
             a.selftest = true;
         } else if arg == "--new-instance" {
             a.new_instance = true;
+        } else if arg == "--mini" {
+            a.mini = true;
         } else if let Some(v) = arg.strip_prefix("--debug=") {
             a.debug = Some(v.into());
         } else if let Some(v) = arg.strip_prefix("--capture=") {
@@ -5200,6 +5282,9 @@ fn main() {
 
             mirrored: false,
             on_top: false,
+            mini: false,
+            pre_mini_rect: Rect::default(),
+            pre_mini_on_top: false,
             skip: None,
             needs_repaint: true,
             last_cw: 0,
@@ -5285,6 +5370,9 @@ fn main() {
         } else {
             app.open_home();
         }
+        if cli.mini && !cli.fullscreen {
+            app.toggle_mini();
+        }
         app.lib_refresh_view();
         SetTimer(main_wnd, 1, 100, std::ptr::null_mut());
         app.needs_repaint = true;
@@ -5302,7 +5390,7 @@ fn main() {
 
         // Save settings + window placement.
         let app = &mut *app_ptr;
-        if !app.fullscreen {
+        if !app.fullscreen && !app.mini {
             let mut rc = Rect::default();
             GetWindowRect(main_wnd, &mut rc);
             app.settings.maximized = IsZoomed(main_wnd) != 0;
