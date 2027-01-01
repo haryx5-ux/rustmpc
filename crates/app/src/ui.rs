@@ -76,6 +76,8 @@ pub enum Action {
     CycleScrollSeek,
     OpenFolder,
     ToggleLibrary,
+    DownloadSubs,
+    PickSub(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +107,8 @@ pub enum Popup {
     Playlists,
     /// Home landing (full overlay; startup screen).
     Home,
+    /// Subtitle download candidates (local-only feature).
+    SubDownload,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -281,6 +285,8 @@ pub struct Snapshot<'a> {
     pub mini: bool,
     pub audio_delay: f64,
     pub sub_delay: f64,
+    pub sub_status: &'a str,
+    pub sub_rows: &'a [(String, String)],
     pub popup: Option<Popup>,
     pub scroll: f32,
     pub hover: Option<Control>,
@@ -1684,6 +1690,8 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         }
         Popup::Panel(Panel::Subtitles) => {
             let mut rows = vec![RowKind::Title("Subtitles".into())];
+            rows.push(item("Download subtitles\u{2026}", "D", false, Action::DownloadSubs));
+            rows.push(RowKind::Sep);
             let tracks: Vec<_> = info.tracks.iter().filter(|t| t.kind == "sub").collect();
             let any = tracks.iter().any(|t| t.selected);
             rows.push(item("Off", "", !any, Action::SelectSub(None)));
@@ -1747,6 +1755,18 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             )));
             rows.push(RowKind::Info(format!("Audio: {}", info.audio_codec)));
             PopupModel { width: 316.0, rows }
+        }
+        Popup::SubDownload => {
+            let mut rows = vec![RowKind::Title("Download subtitles".into())];
+            if !snap.sub_status.is_empty() {
+                rows.push(RowKind::Info(snap.sub_status.to_string()));
+            }
+            for (i, (text, right)) in snap.sub_rows.iter().enumerate() {
+                rows.push(item(text, right, false, Action::PickSub(i)));
+            }
+            rows.push(RowKind::Sep);
+            rows.push(item("Back", "", false, Action::OpenPanel(Panel::Subtitles)));
+            PopupModel { width: 460.0, rows }
         }
         // The Playlist surface is a docked side panel now (see
         // draw_pl_dock); popup_model keeps it out of the generic row path.

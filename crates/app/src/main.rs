@@ -7,6 +7,7 @@ mod overlay;
 mod playlist;
 mod playlists;
 mod settings;
+mod subs;
 mod ui;
 mod win;
 
@@ -185,6 +186,19 @@ pub struct App {
     home_folder_expanded: Vec<bool>,
     home_continue: Vec<usize>,
     home_favs: Vec<usize>,
+    // Subtitle download (local-only feature).
+    sub_rx: Option<Receiver<SubEvent>>,
+    sub_status: String,
+    sub_candidates: Vec<subs::Candidate>,
+    sub_rows: Vec<(String, String)>,
+    sub_for: Option<PathBuf>,
+    sub_auto_pick: bool,
+    sub_info_refresh: Option<Instant>,
+}
+
+enum SubEvent {
+    SearchDone(subs::SearchOutcome),
+    DownloadDone(Result<PathBuf, String>),
 }
 
 impl App {
@@ -203,6 +217,106 @@ impl App {
         self.osd = Some(Osd { label: text, frac: None, volume: false, at: Instant::now() });
         self.show_controls();
         self.needs_repaint = true;
+    }
+
+    fn sub_langs(&self) -> Vec<String> {
+        let langs: Vec<String> = self.settings.subs_langs.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        if langs.is_empty() { vec!["en".into(), "id".into()] } else { langs }
+    }
+
+    fn start_sub_search(&mut self, auto_pick: bool) {
+        let Some(path) = self.current_path.clone() else {
+            self.toast("No video playing".into());
+            return;
+        };
+        self.sub_auto_pick = auto_pick;
+        self.sub_for = Some(path.clone());
+        self.sub_candidates.clear();
+        self.sub_rows.clear();
+        self.sub_status = "Searching SubDL + SubtitleCat\u{2026}".into();
+        self.popup = Some(Popup::SubDownload);
+        self.scroll = 0.0;
+        let (tx, rx) = channel();
+        self.sub_rx = Some(rx);
+        let langs = self.sub_langs();
+        let key = self.settings.subdl_api_key.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(SubEvent::SearchDone(subs::search_all(&path, &langs, &key)));
+        });
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn pick_sub(&mut self, i: usize) {
+        let (Some(cand), Some(video)) = (self.sub_candidates.get(i).cloned(), self.sub_for.clone()) else { return };
+        self.sub_status = format!("Downloading {} {} subtitle\u{2026}", cand.lang.to_ascii_uppercase(), cand.provider);
+        let (tx, rx) = channel();
+        self.sub_rx = Some(rx);
+        let config = settings::config_dir();
+        std::thread::spawn(move || {
+            let _ = tx.send(SubEvent::DownloadDone(subs::download_candidate(&cand, &video, &config)));
+        });
+        self.needs_repaint = true;
+        self.flush();
+    }
+
+    fn poll_subs(&mut self) {
+        if let Some(at) = self.sub_info_refresh {
+            if at.elapsed() > std::time::Duration::from_millis(400) {
+                self.sub_info_refresh = None;
+                self.info = self.player().media_info();
+                self.needs_repaint = true;
+            }
+        }
+        let Some(rx) = &self.sub_rx else { return };
+        match rx.try_recv() {
+            Ok(SubEvent::SearchDone(outcome)) => {
+                self.sub_rx = None;
+                self.sub_candidates = outcome.candidates;
+                self.sub_rows = self.sub_candidates.iter().map(|c| {
+                    let mut text = c.release.clone();
+                    if text.chars().count() > 52 {
+                        text = text.chars().take(51).collect::<String>() + "\u{2026}";
+                    }
+                    (text, format!("{} \u{b7} {}", c.lang.to_ascii_uppercase(), c.provider))
+                }).collect();
+                self.sub_status = if self.sub_candidates.is_empty() {
+                    let mut s = "No subtitles found".to_string();
+                    if !outcome.notes.is_empty() {
+                        s.push_str(&format!(" ({})", outcome.notes.join("; ")));
+                    }
+                    s
+                } else {
+                    format!("{} found \u{2014} click to download", self.sub_candidates.len())
+                };
+                self.needs_repaint = true;
+                if self.sub_auto_pick && !self.sub_candidates.is_empty() {
+                    self.sub_auto_pick = false;
+                    self.pick_sub(0);
+                }
+            }
+            Ok(SubEvent::DownloadDone(Ok(saved))) => {
+                self.sub_rx = None;
+                self.player().cmd(&["sub-add", &saved.to_string_lossy(), "select"]);
+                self.settings.subtitles_on = true;
+                self.sub_info_refresh = Some(Instant::now());
+                let name = saved.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                self.sub_status = format!("Saved {name}");
+                self.toast(format!("Subtitle saved: {name}"));
+                self.needs_repaint = true;
+            }
+            Ok(SubEvent::DownloadDone(Err(e))) => {
+                self.sub_rx = None;
+                self.sub_status = format!("Download failed: {e}");
+                self.toast(format!("Subtitle download failed: {e}"));
+                self.needs_repaint = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.sub_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     fn volume_osd(&mut self) {
@@ -718,6 +832,8 @@ impl App {
                 self.go_idle();
             }
             Action::ToggleLibrary => self.toggle_library(),
+            Action::DownloadSubs => self.start_sub_search(false),
+            Action::PickSub(i) => self.pick_sub(i),
             Action::Prev => self.prev(),
             Action::Next => self.next(),
             Action::SeekAbs(t) => {
@@ -2233,6 +2349,10 @@ impl App {
                 self.handle_action(Action::ToggleSubtitles);
                 true
             }
+            0x44 if !ctrl => {
+                self.handle_action(Action::DownloadSubs);
+                true
+            }
             0x4C => {
                 self.handle_action(Action::ToggleLoop);
                 true
@@ -3166,6 +3286,8 @@ impl App {
                 mini: self.mini,
                 audio_delay,
                 sub_delay,
+                sub_status: &self.sub_status,
+                sub_rows: &self.sub_rows,
                 popup: self.popup,
                 scroll: self.scroll,
                 hover: self.hover,
@@ -3388,7 +3510,7 @@ impl App {
                 let ww = model.width + 2.0 * ui::PAD;
                 let avail = match popup {
                     Popup::Menu | Popup::SubMenu(_) => (ch_log - 16.0).max(80.0),
-                    Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
+                    Popup::Panel(_) | Popup::SubDownload => (ch_log - ui::BOTTOM_H - 4.0 - 8.0 - 8.0).max(80.0),
                     Popup::Playlist | Popup::PlaylistProps => (ch_log - 42.0 - ui::BOTTOM_H - 16.0).max(120.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => (ch_log - 16.0).max(120.0),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => (ch_log - 16.0).max(120.0), // handled above
@@ -3397,14 +3519,14 @@ impl App {
                 let wh = content_h + 2.0 * ui::PAD;
                 let x_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
-                    Popup::Panel(_) | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
+                    Popup::Panel(_) | Popup::SubDownload | Popup::Playlist | Popup::PlaylistProps => (w_log - 12.0 - ww).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.0.clamp(8.0, (w_log - ww - 8.0).max(8.0)),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => 12.0,
                 };
                 let y_log = match popup {
                     Popup::Menu | Popup::SubMenu(_) => self.menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Playlist | Popup::PlaylistProps => 42.0,
-                    Popup::Panel(_) => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
+                    Popup::Panel(_) | Popup::SubDownload => (ch_log - ui::BOTTOM_H - 4.0 - wh).max(8.0),
                     Popup::PlaylistMenu | Popup::PlaylistSort | Popup::PlaylistOptions => self.pl_menu_pos.1.clamp(8.0, (ch_log - wh - 8.0).max(8.0)),
                     Popup::Library | Popup::Nav | Popup::Playlists | Popup::Home => 42.0,
                 };
@@ -3483,6 +3605,7 @@ impl App {
             "decoder" => self.toggle_popup(Popup::Panel(Panel::Decoder)),
             "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
             "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
+            "subdownload" => self.start_sub_search(false),
             "chapters" => self.toggle_popup(Popup::Panel(Panel::Chapters)),
             "settings" => self.toggle_popup(Popup::Panel(Panel::Settings)),
             "osd" => self.volume_osd(),
@@ -4190,6 +4313,7 @@ impl App {
     fn tick(&mut self) {
         self.tick_count += 1;
         self.lib_poll();
+        self.poll_subs();
         self.music_request_cover();
         if self.tick_count % 50 == 0 && !self.idle && !self.player().paused() {
             self.save_resume();
@@ -4968,6 +5092,7 @@ struct CliArgs {
     selftest: bool,
     new_instance: bool,
     mini: bool,
+    fetch_subs: bool,
 }
 
 fn parse_cli() -> CliArgs {
@@ -4987,6 +5112,7 @@ fn parse_cli() -> CliArgs {
         selftest: false,
         new_instance: false,
         mini: false,
+        fetch_subs: false,
     };
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -5000,6 +5126,8 @@ fn parse_cli() -> CliArgs {
             a.new_instance = true;
         } else if arg == "--mini" {
             a.mini = true;
+        } else if arg == "--fetch-subs" {
+            a.fetch_subs = true;
         } else if let Some(v) = arg.strip_prefix("--debug=") {
             a.debug = Some(v.into());
         } else if let Some(v) = arg.strip_prefix("--capture=") {
@@ -5364,6 +5492,13 @@ fn main() {
             home_folder_expanded: Vec::new(),
             home_continue: Vec::new(),
             home_favs: Vec::new(),
+        sub_rx: None,
+        sub_status: String::new(),
+        sub_candidates: Vec::new(),
+        sub_rows: Vec::new(),
+        sub_for: None,
+        sub_auto_pick: false,
+        sub_info_refresh: None,
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
@@ -5399,6 +5534,9 @@ fn main() {
         }
         if cli.mini && !cli.fullscreen {
             app.toggle_mini();
+        }
+        if cli.fetch_subs && !cli.files.is_empty() {
+            app.start_sub_search(true);
         }
         app.lib_refresh_view();
         SetTimer(main_wnd, 1, 100, std::ptr::null_mut());

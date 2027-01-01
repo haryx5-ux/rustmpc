@@ -20,6 +20,9 @@ pub struct Settings {
     pub scroll_seek_secs: f64,
     pub library_grid: bool,
     pub library_sort: u8,
+    pub subdl_api_key: String,
+    pub subs_langs: String,
+    pub subs_auto: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +44,9 @@ impl Default for Settings {
             scroll_seek_secs: 10.0,
             library_grid: true,
             library_sort: 0,
+            subdl_api_key: String::new(),
+            subs_langs: "en,id".into(),
+            subs_auto: true,
         }
     }
 }
@@ -83,6 +89,9 @@ impl Settings {
                 "scroll_seek_secs" => s.scroll_seek_secs = v.parse().unwrap_or(10.0),
                 "library_grid" => s.library_grid = v == "yes",
                 "library_sort" => s.library_sort = v.parse().unwrap_or(0),
+                "subdl_api_key" => s.subdl_api_key = v.into(),
+                "subs_langs" => s.subs_langs = v.into(),
+                "subs_auto" => s.subs_auto = v == "yes",
                 _ => {}
             }
         }
@@ -93,7 +102,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -110,6 +119,9 @@ impl Settings {
             self.scroll_seek_secs,
             if self.library_grid { "yes" } else { "no" },
             self.library_sort,
+            self.subdl_api_key,
+            self.subs_langs,
+            if self.subs_auto { "yes" } else { "no" },
         );
         let _ = std::fs::write(settings_path(), text);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "rustmpc"
-version = "0.4.4"
+version = "0.4.5+local.1"
 edition = "2021"
 description = "RustMPC — sleek Windows media player, MPC-class efficiency"
 
@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustmpc-engine = { path = "../engine" }
+miniz_oxide = "0.8"
 windows = { version = "0.57", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
