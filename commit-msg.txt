@@ -1,7 +1,0 @@
-v0.3.3 UI revamp 1/5: layout shell + left navigation panel
-
-Hamburger opens a mockup-style left drawer (overlay): logo, Home,
-Library, Playlists, Music (placeholder), Favorites, Continue,
-Open file/folder, Settings, library stats footer. Layout shell
-computes the video/strip width minus the right dock for the
-playlist panel stage. Selftest ST43 nav_drawer; ST19 updated.
