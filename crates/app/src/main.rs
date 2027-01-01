@@ -77,6 +77,10 @@ pub struct App {
     playlist_path: Option<PathBuf>,
     menu_pos: (f32, f32),
     eof_handled: bool,
+    /// EOF signals count only after the current file's FileLoaded:
+    /// eof-reached stays true from the previous file during loadfile,
+    /// which otherwise cascades advance_eof (repeat/shuffle bug).
+    eof_armed: bool,
     overlay_state: i8,
     pl_show_durations: bool,
     pl_hide_missing: bool,
@@ -325,11 +329,13 @@ impl App {
 
     fn play_current(&mut self) {
         self.eof_handled = false;
+        self.eof_armed = false;
         self.play_current_dir(1);
     }
 
     /// Play playlist[index], skipping missing files in `dir` direction.
     fn play_current_dir(&mut self, dir: i32) {
+        self.eof_armed = false;
         if self.playlist.is_empty() {
             return;
         }
@@ -621,6 +627,7 @@ impl App {
                         self.play_current();
                     }
                 } else if self.player().eof_reached() {
+                    self.eof_handled = false;
                     self.player().seek_abs(0.0);
                     self.player().set_pause(false);
                 } else {
@@ -1039,17 +1046,21 @@ impl App {
         match hit {
             PlsHit::Close => self.close_popup(),
             PlsHit::AddNew => {
-                let items = self.playlist.clone();
-                match playlists::create_playlist(&items) {
-                    Some(path) => {
-                        self.pls_refresh();
-                        for e in &mut self.pls_entries {
-                            e.expanded = e.path == path;
-                        }
-                        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        self.toast(format!("Created {name} ({} items)", items.len()));
+                let files = open_playlist_dialog(self.main_wnd, &self.settings.last_folder);
+                let mut added: Vec<PathBuf> = Vec::new();
+                for f in files {
+                    let p = PathBuf::from(&f);
+                    if playlist::is_playlist_file(&p) {
+                        self.pls_store.record_history(&p);
+                        added.push(p);
                     }
-                    None => self.toast("Could not create playlist".into()),
+                }
+                if !added.is_empty() {
+                    self.pls_refresh();
+                    for e in &mut self.pls_entries {
+                        e.expanded = added.contains(&e.path);
+                    }
+                    self.toast(format!("Added {} playlist(s)", added.len()));
                 }
             }
             PlsHit::ScanFolder => {
@@ -3408,6 +3419,25 @@ impl App {
                 self.flush();
                 let ok = docked && expanded && self.popup.is_none() && !self.right_dock;
                 self.st_log(format!("ST44 playlists_dock entries={} {}", self.pls_entries.len(), if ok { "PASS" } else { "FAIL" }));
+                let saved_playlist = self.playlist.clone();
+                let saved_index = self.index;
+                if let Some(first) = saved_playlist.first().cloned() {
+                    self.playlist = vec![first.clone(), first.clone(), first];
+                    self.repeat_mode = 1;
+                    self.index = 2;
+                    self.eof_armed = true;
+                    self.advance_eof();
+                    let wrapped = self.index == 0 && !self.eof_armed;
+                    self.repeat_mode = 3;
+                    self.eof_armed = true;
+                    self.advance_eof();
+                    let shuffled = self.index != 0;
+                    let ok = wrapped && shuffled;
+                    self.st_log(format!("ST45 repeat_shuffle wrapped={wrapped} shuffled={shuffled} {}", if ok { "PASS" } else { "FAIL" }));
+                }
+                self.repeat_mode = 0;
+                self.playlist = saved_playlist;
+                self.index = saved_index;
                 self.library.folders = std::mem::take(&mut self.st_lib_folders);
                 self.library.entries = std::mem::take(&mut self.st_lib_entries);
                 self.library.save();
@@ -3504,6 +3534,7 @@ impl App {
             match ev {
                 Event::Shutdown => unsafe { PostQuitMessage(0) },
                 Event::FileLoaded => {
+                    self.eof_armed = true;
                     if let Some(sub) = self.pending_subtitle.take() {
                         self.player().cmd(&["sub-add", &sub.to_string_lossy(), "select"]);
                     }
@@ -3540,7 +3571,7 @@ impl App {
                     self.needs_repaint = true;
                 }
                 Event::EndFileEof => {
-                    if !self.eof_handled {
+                    if self.eof_armed && !self.eof_handled {
                         self.eof_handled = true;
                         self.advance_eof();
                     }
@@ -3569,7 +3600,7 @@ impl App {
             self.overlay_state = ov;
             set_taskbar_overlay(self.main_wnd, ov);
         }
-        if !self.idle && !self.eof_handled && self.repeat_mode != 2 && self.player().eof_reached() {
+        if !self.idle && self.eof_armed && !self.eof_handled && self.repeat_mode != 2 && self.player().eof_reached() {
             self.eof_handled = true;
             self.advance_eof();
         }
@@ -4524,6 +4555,7 @@ fn main() {
             playlist_path: None,
             menu_pos: (8.0, 42.0),
             eof_handled: false,
+            eof_armed: false,
         overlay_state: -1,
             pl_show_durations: true,
             pl_hide_missing: false,

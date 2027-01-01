@@ -147,22 +147,6 @@ pub fn collect_from(created: &Path, folders: &[PathBuf], history: &[(PathBuf, u6
     out
 }
 
-/// Create a new playlist file in the created dir from `items`
-/// (may be empty). Returns its path.
-pub fn create_playlist(items: &[Item]) -> Option<PathBuf> {
-    let dir = created_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    for n in 1..1000 {
-        let name = if n == 1 { "New Playlist".to_string() } else { format!("New Playlist {n}") };
-        let path = dir.join(format!("{name}.mpcpl"));
-        if !path.exists() {
-            playlist::save_mpcpl(&path, items).ok()?;
-            return Some(path);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

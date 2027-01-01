@@ -302,10 +302,22 @@ const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 
 /// Native multi-select open dialog. Returns chosen file paths.
 pub fn open_file_dialog(owner: HWND, initial_dir: &str) -> Vec<String> {
-    let filter: Vec<u16> = "Media & playlists\u{0}*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.flac;*.wav;*.ogg;*.m4a;*.aac;*.opus;*.ts;*.m2ts;*.wmv;*.flv;*.mpcpl;*.m3u;*.m3u8;*.pls\u{0}Playlists\u{0}*.mpcpl;*.m3u;*.m3u8;*.pls\u{0}All files\u{0}*.*\u{0}\u{0}"
-        .encode_utf16().collect();
-    let _ = filter.len();
-    let title = wide("Open media");
+    open_dialog(owner, initial_dir, false)
+}
+
+/// Open dialog filtered to playlist files only (Add playlist).
+pub fn open_playlist_dialog(owner: HWND, initial_dir: &str) -> Vec<String> {
+    open_dialog(owner, initial_dir, true)
+}
+
+fn open_dialog(owner: HWND, initial_dir: &str, playlists_only: bool) -> Vec<String> {
+    let filter: Vec<u16> = if playlists_only {
+        "Playlists\u{0}*.mpcpl;*.m3u;*.m3u8;*.pls\u{0}All files\u{0}*.*\u{0}\u{0}".encode_utf16().collect()
+    } else {
+        "Media & playlists\u{0}*.mp4;*.mkv;*.webm;*.mov;*.avi;*.mp3;*.flac;*.wav;*.ogg;*.m4a;*.aac;*.opus;*.ts;*.m2ts;*.wmv;*.flv;*.mpcpl;*.m3u;*.m3u8;*.pls\u{0}Playlists\u{0}*.mpcpl;*.m3u;*.m3u8;*.pls\u{0}All files\u{0}*.*\u{0}\u{0}"
+            .encode_utf16().collect()
+    };
+    let title = wide(if playlists_only { "Add playlist" } else { "Open media" });
     let init = wide(initial_dir);
     let mut buf: Vec<u16> = vec![0; 32768];
     let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
