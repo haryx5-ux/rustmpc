@@ -272,6 +272,10 @@ impl App {
                 ShowWindow(self.bottom_wnd, SW_HIDE);
                 ShowWindow(self.popup_wnd, SW_HIDE);
                 ShowWindow(self.popup2_wnd, SW_HIDE);
+                // Restore to the same size must still repaint: the
+                // strips were hidden (and must never be painted at
+                // minimized geometry, which is ~160px wide).
+                self.needs_repaint = true;
                 return;
             }
             let mut origin = Point { x: 0, y: 0 };
@@ -280,36 +284,36 @@ impl App {
             self.last_cw = cw;
             self.last_ch = ch;
             self.last_scale = scale;
-            if !size_changed {
-                // Same geometry: just move the strips along with the window.
-                SetWindowPos(self.top_wnd, std::ptr::null_mut(), origin.x, origin.y, cw, top_h, SWP_NOZORDER | SWP_NOACTIVATE);
-                SetWindowPos(self.bottom_wnd, std::ptr::null_mut(), origin.x, origin.y + ch - bot_h, cw, bot_h, SWP_NOZORDER | SWP_NOACTIVATE);
-                if let Some(pv) = &self.popup_view {
-                    let px = origin.x + (pv.x * scale).round() as i32;
-                    let py = origin.y + (pv.y * scale).round() as i32;
-                    let pw = (pv.w * scale).round() as i32;
-                    let ph = (pv.h * scale).round() as i32;
-                    SetWindowPos(self.popup_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-                if let Some(pv) = &self.pl_menu_view {
-                    let px = origin.x + (pv.x * scale).round() as i32;
-                    let py = origin.y + (pv.y * scale).round() as i32;
-                    let pw = (pv.w * scale).round() as i32;
-                    let ph = (pv.h * scale).round() as i32;
-                    SetWindowPos(self.popup2_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
-                }
-                if self.controls_visible {
-                    self.flush();
-                }
-            } else {
+            // Always move/resize the strips with the window, even on a
+            // size change: paint present() also does this, but geometry
+            // must be right even if that paint is skipped or stale.
+            SetWindowPos(self.top_wnd, std::ptr::null_mut(), origin.x, origin.y, cw, top_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(self.bottom_wnd, std::ptr::null_mut(), origin.x, origin.y + ch - bot_h, cw, bot_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if let Some(pv) = &self.popup_view {
+                let px = origin.x + (pv.x * scale).round() as i32;
+                let py = origin.y + (pv.y * scale).round() as i32;
+                let pw = (pv.w * scale).round() as i32;
+                let ph = (pv.h * scale).round() as i32;
+                SetWindowPos(self.popup_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if let Some(pv) = &self.pl_menu_view {
+                let px = origin.x + (pv.x * scale).round() as i32;
+                let py = origin.y + (pv.y * scale).round() as i32;
+                let pw = (pv.w * scale).round() as i32;
+                let ph = (pv.h * scale).round() as i32;
+                SetWindowPos(self.popup2_wnd, std::ptr::null_mut(), px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if size_changed {
                 self.w_log = cw as f32 / scale;
                 if self.idle || self.is_music() {
                     InvalidateRect(self.main_wnd, std::ptr::null(), 0);
                 }
                 if self.controls_visible {
                     self.needs_repaint = true;
-                    self.flush();
                 }
+            }
+            if self.controls_visible {
+                self.flush();
             }
         }
     }
@@ -3070,6 +3074,12 @@ impl App {
     }
 
     fn paint_overlay(&mut self) {
+        // Never paint at minimized geometry (~160px wide): the tiny
+        // paint would stick after restore when paused, because no
+        // progress repaint runs to overwrite it.
+        if unsafe { IsIconic(self.main_wnd) } != 0 {
+            return;
+        }
         let Some(o) = self.overlay.as_ref() else { return };
         let scale = o.scale;
         unsafe {
@@ -4375,6 +4385,23 @@ impl App {
             return;
         }
         self.selftest_tick();
+        // Self-heal stale strip geometry: if a strip window no longer
+        // matches the client width (e.g. painted while minimized, then
+        // restored to the same size while paused), repaint even though
+        // nothing else asked for one.
+        if self.controls_visible && unsafe { IsIconic(self.main_wnd) } == 0 {
+            let mut rc = Rect::default();
+            let mut brc = Rect::default();
+            let mut trc = Rect::default();
+            unsafe {
+                GetClientRect(self.main_wnd, &mut rc);
+                GetWindowRect(self.bottom_wnd, &mut brc);
+                GetWindowRect(self.top_wnd, &mut trc);
+            }
+            if brc.w() != rc.w() || trc.w() != rc.w() {
+                self.needs_repaint = true;
+            }
+        }
         // repaint: on demand, plus seek progress at 5 fps while visible+playing
         let progress_paint = self.controls_visible && !self.idle && !self.player().paused() && self.tick_count % 5 == 0;
         if self.needs_repaint || progress_paint {
