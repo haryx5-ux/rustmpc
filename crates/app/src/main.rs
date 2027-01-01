@@ -2105,6 +2105,7 @@ impl App {
             Control::Captions => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
             Control::OnTop => self.handle_action(Action::ToggleOnTop),
             Control::Speed => self.toggle_popup(Popup::Panel(Panel::Speed)),
+            Control::DecoderChip => self.toggle_popup(Popup::Panel(Panel::Decoder)),
             Control::Playlist => self.toggle_playlist(),
             Control::Fullscreen => self.handle_action(Action::Fullscreen),
             _ => {}
@@ -2824,6 +2825,7 @@ impl App {
             let music = self.is_music();
 
             self.lib_request_thumbs();
+            let hwdec_current = if self.idle { String::new() } else { self.player().prop("hwdec-current") };
             let lib_rect = self.lib_surface_rect();
             let snap = Snapshot {
                 idle: self.idle,
@@ -2840,6 +2842,7 @@ impl App {
                 has_prev,
                 has_next,
                 hw_mode: self.player().hw_mode,
+                hwdec_current: &hwdec_current,
                 osd: osd_label.as_deref(),
                 osd_frac,
                 osd_volume,
@@ -3117,6 +3120,7 @@ impl App {
                 }
             }
             "speed" => self.toggle_popup(Popup::Panel(Panel::Speed)),
+            "decoder" => self.toggle_popup(Popup::Panel(Panel::Decoder)),
             "audio" => self.toggle_popup(Popup::Panel(Panel::Audio)),
             "subtitles" => self.toggle_popup(Popup::Panel(Panel::Subtitles)),
             "chapters" => self.toggle_popup(Popup::Panel(Panel::Chapters)),
@@ -3646,6 +3650,17 @@ impl App {
                 self.home_activate(HomeHit::Close);
                 let ok = home_open && recent_ok && hit == Some(HomeHit::AddFolder) && self.popup.is_none();
                 self.st_log(format!("ST46 home recent={} {}", self.recent.items.len(), if ok { "PASS" } else { "FAIL" }));
+                self.info = self.player().media_info();
+                self.show_controls();
+                self.needs_repaint = true;
+                self.flush();
+                let chips = self.layout.as_ref().map(|l| l.chips.len()).unwrap_or(0);
+                self.activate_control(Control::DecoderChip);
+                let panel = self.popup == Some(Popup::Panel(Panel::Decoder));
+                self.close_popup();
+                let hw = self.player().prop("hwdec-current");
+                let ok = chips >= 2 && panel;
+                self.st_log(format!("ST47 info_chips chips={chips} hwdec={hw} {}", if ok { "PASS" } else { "FAIL" }));
                 self.playlist = saved_playlist;
                 self.index = saved_index;
                 self.library.folders = std::mem::take(&mut self.st_lib_folders);

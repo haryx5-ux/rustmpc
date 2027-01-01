@@ -150,6 +150,9 @@ pub struct MediaInfo {
     pub video_codec: String,
     pub audio_codec: String,
     pub hwdec_current: String,
+    pub video_bitrate: i64,
+    pub audio_bitrate: i64,
+    pub audio_channels: i64,
     pub tracks: Vec<Track>,
     pub chapters: Vec<Chapter>,
 }
@@ -385,6 +388,9 @@ impl Player {
             video_codec: self.prop("video-codec"),
             audio_codec: self.prop("audio-codec"),
             hwdec_current: self.prop("hwdec-current"),
+            video_bitrate: self.prop_i64("video-bitrate"),
+            audio_bitrate: self.prop_i64("audio-bitrate"),
+            audio_channels: self.prop_i64("audio-params/channel-count"),
             ..Default::default()
         };
         let n = self.prop_i64("track-list/count");

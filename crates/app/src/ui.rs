@@ -79,6 +79,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Panel {
+    Decoder,
     Speed,
     Audio,
     Subtitles,
@@ -194,6 +195,7 @@ pub enum Control {
     Fullscreen,
     Seek,
     Volume,
+    DecoderChip,
     PopupRow(usize),
 }
 
@@ -213,6 +215,8 @@ pub struct Snapshot<'a> {
     pub has_prev: bool,
     pub has_next: bool,
     pub hw_mode: HwMode,
+    /// Live hwdec-current ("d3d11va" / "dxva2" / "no" / ...).
+    pub hwdec_current: &'a str,
     pub osd: Option<&'a str>,
     pub osd_frac: Option<f32>,
     pub osd_volume: bool,
@@ -538,6 +542,41 @@ pub struct Layout {
     pub seek_r: f32,
     pub k0: f32,
     pub kw: f32,
+    /// Info chips above the seek bar: (label, x, w, is_decoder).
+    pub chips: Vec<(String, f32, f32, bool)>,
+}
+
+pub fn codec_label(codec: &str) -> String {
+    match codec.to_lowercase().as_str() {
+        "h264" => "H.264".into(),
+        "hevc" => "HEVC".into(),
+        "vp9" => "VP9".into(),
+        "vp8" => "VP8".into(),
+        "av1" => "AV1".into(),
+        "mpeg4" => "MPEG-4".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        "aac" => "AAC".into(),
+        "mp3" => "MP3".into(),
+        "flac" => "FLAC".into(),
+        "opus" => "Opus".into(),
+        "vorbis" => "Vorbis".into(),
+        "ac3" => "AC-3".into(),
+        "eac3" => "E-AC-3".into(),
+        "dts" => "DTS".into(),
+        "truehd" => "TrueHD".into(),
+        "" => String::new(),
+        other => other.to_uppercase(),
+    }
+}
+
+pub fn decoder_label(hwdec_current: &str) -> &'static str {
+    match hwdec_current {
+        "d3d11va" => "D3D11VA",
+        "d3d11va-copy" => "D3D11VA copy",
+        "dxva2" => "DXVA2",
+        "dxva2-copy" => "DXVA2 copy",
+        _ => "Software",
+    }
 }
 
 /// Bottom-strip layout for client width `snap.w` (coordinates are strip-local).
@@ -547,6 +586,44 @@ pub fn bottom_layout(g: &Gfx, snap: &Snapshot) -> Layout {
     let time = measure_time(g, &time_text, 14.5, W_SEMI);
     let time_w = time.width();
     let row = row_layout(0.0, w, time_w, snap.music);
+    let mut chips: Vec<(String, f32, f32, bool)> = Vec::new();
+    if !snap.idle && !snap.music && snap.info.width > 0 {
+        let info = snap.info;
+        let mut labels: Vec<String> = vec![format!("{}x{}", info.width, info.height)];
+        let vc = codec_label(&info.video_codec);
+        if !vc.is_empty() {
+            labels.push(vc);
+        }
+        if info.fps > 0.0 {
+            labels.push(format!("{:.3} fps", info.fps));
+        }
+        if info.video_bitrate > 0 {
+            labels.push(format!("{:.1} Mbps", info.video_bitrate as f64 / 1_000_000.0));
+        }
+        let ac = codec_label(&info.audio_codec);
+        if !ac.is_empty() {
+            let ch = match info.audio_channels {
+                1 => " mono",
+                2 => " stereo",
+                6 => " 5.1",
+                8 => " 7.1",
+                _ => "",
+            };
+            labels.push(format!("{ac}{ch}"));
+        }
+        let dec = format!("{} \u{25be}", decoder_label(snap.hwdec_current));
+        let dec_w = g.text_w(&dec, 12.0, W_SEMI) + 24.0;
+        let mut x = SIDE;
+        for label in labels {
+            let cw = g.text_w(&label, 12.0, W_REG) + 22.0;
+            if x + cw > w - SIDE - dec_w - 12.0 {
+                break;
+            }
+            chips.push((label, x, cw, false));
+            x += cw + 8.0;
+        }
+        chips.push((dec, w - SIDE - dec_w, dec_w, true));
+    }
     let seek_l = SIDE;
     let seek_r = w - SIDE;
     Layout {
@@ -560,6 +637,7 @@ pub fn bottom_layout(g: &Gfx, snap: &Snapshot) -> Layout {
         seek_r,
         k0: seek_l + KNOB_INSET,
         kw: (seek_r - seek_l) - 2.0 * KNOB_INSET,
+        chips,
     }
 }
 
@@ -594,6 +672,12 @@ pub fn hit_top(w: f32, fullscreen: bool, maximized: bool, lx: f32, ly: f32) -> O
 pub fn hit_bottom(lay: &Layout, fullscreen: bool, lx: f32, ly: f32) -> Option<Control> {
     let row = &lay.row;
     let half = BTN_STEP / 2.0;
+
+    for (_, x, cw, is_dec) in &lay.chips {
+        if *is_dec && lx >= *x && lx < x + cw && ly >= 6.0 && ly < 36.0 {
+            return Some(Control::DecoderChip);
+        }
+    }
 
     // Seek bar
     if lx >= lay.seek_l && lx <= lay.seek_r && (ly - lay.seek_y).abs() <= 10.0 {
@@ -680,6 +764,7 @@ pub fn tip_for(c: Control, paused: bool, muted: bool, maximized: bool, repeat_mo
         Control::Speed => "Playback speed".into(),
         Control::Playlist => "Playlist (Ctrl+7)".into(),
         Control::Fullscreen => "Full screen (Enter)".into(),
+        Control::DecoderChip => "Decoder - click to change".into(),
         _ => return None,
     })
 }
@@ -1143,6 +1228,21 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
 
     g.eased_shade(0.0, 0.0, w, BOTTOM_H, 175.0 / 255.0, false);
 
+    // Info chips: resolution / codec / fps / bitrate / audio / decoder.
+    for (label, x, cw, is_dec) in &lay.chips {
+        let hover = *is_dec && snap.hover == Some(Control::DecoderChip);
+        let open = *is_dec && snap.popup == Some(Popup::Panel(Panel::Decoder));
+        if *is_dec {
+            g.fill_pill(*x, 7.0, *cw, 27.0, Color::rgba(accent.r, accent.g, accent.b, if hover || open { 90 } else { 55 }));
+            g.stroke_rect(*x, 7.0, *cw, 27.0, 13.5, Color::rgba(accent.r, accent.g, accent.b, 150), 1.0);
+            g.text(x + cw / 2.0, 20.5, label, 12.0, W_SEMI, white, Align::Center);
+        } else {
+            g.fill_pill(*x, 7.0, *cw, 27.0, Color::black(95));
+            g.stroke_rect(*x, 7.0, *cw, 27.0, 13.5, white_a(26), 1.0);
+            g.text(x + cw / 2.0, 20.5, label, 12.0, W_REG, Color::rgba(235, 238, 245, 225), Align::Center);
+        }
+    }
+
     // ── Seek bar ──────────────────────────────────────────────────────────
     let duration = snap.duration;
     let dragging = snap.drag_frac.is_some();
@@ -1524,6 +1624,15 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
                 rows.push(item(&format!("{}   {}", fmt_time(ch.time), title), "", current, Action::SeekAbs(ch.time)));
             }
             PopupModel { width: 340.0, rows }
+        }
+        Popup::Panel(Panel::Decoder) => {
+            let mut rows = vec![RowKind::Title("Decoder".into())];
+            rows.push(RowKind::Info(format!("Active: {}", decoder_label(snap.hwdec_current))));
+            for mode in HwMode::ALL {
+                rows.push(item(mode.label(), "", snap.hw_mode == mode, Action::SetHwMode(mode)));
+            }
+            rows.push(RowKind::Info("Applies live; unsupported codecs stay on Software.".into()));
+            PopupModel { width: 300.0, rows }
         }
         Popup::Panel(Panel::Settings) => {
             let mut rows = vec![RowKind::Title("Settings".into()), RowKind::Label("Hardware decoding".into())];
