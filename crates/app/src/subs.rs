@@ -174,6 +174,11 @@ impl Drop for Handle {
 
 /// HTTPS GET with a size cap. Returns (status, body).
 pub fn http_get(url: &str, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
+    http_get_h(url, max_bytes, "")
+}
+
+/// Same, with extra request headers ("Name: value\r\n" lines).
+pub fn http_get_h(url: &str, max_bytes: usize, extra_headers: &str) -> Result<(u32, Vec<u8>), String> {
     let rest = url.strip_prefix("https://").ok_or("only https URLs are supported")?;
     let (host, object) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -201,7 +206,7 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
         if request.0.is_null() {
             return Err("WinHttpOpenRequest failed".into());
         }
-        let headers = wide("Accept: */*\r\nAccept-Encoding: identity\r\n");
+        let headers = wide(&format!("Accept: */*\r\nAccept-Encoding: identity\r\n{extra_headers}"));
         WinHttpAddRequestHeaders(request.0, headers.as_ptr(), u32::MAX, 0x2000_0000);
         if WinHttpSendRequest(request.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
             return Err(format!("request to {host} failed (network?)"));

@@ -188,9 +188,184 @@ fn norm(s: &str) -> String {
     s.to_ascii_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// Fetch chain: LRCLIB (synced) -> LiriQo (synced, strong Indonesian
+/// coverage) -> KapanLagi Lirik (plain, Indonesian catalogue).
+pub fn fetch(artist: &str, title: &str, album: &str, duration: f64, client_id: &str) -> Result<Lyrics, String> {
+    match fetch_lrclib(artist, title, album, duration) {
+        Ok(l) => return Ok(l),
+        Err(e) => {
+            if let Ok(l) = fetch_liriqo(artist, title, duration, client_id) {
+                return Ok(l);
+            }
+            if let Ok(l) = fetch_kapanlagi(artist, title) {
+                return Ok(l);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// LiriQo (api.liriqo-alfarrizi.my.id): free Indonesian lyrics API,
+/// synced timed[] lines. Requires a stable per-install X-Client-ID.
+fn fetch_liriqo(artist: &str, title: &str, duration: f64, client_id: &str) -> Result<Lyrics, String> {
+    if artist.trim().is_empty() || title.trim().is_empty() {
+        return Err("no artist/title".into());
+    }
+    let enc = crate::subs::url_encode;
+    let mut url = format!(
+        "https://api.liriqo-alfarrizi.my.id/v1/lyrics?title={}&artist={}",
+        enc(title),
+        enc(artist)
+    );
+    if duration > 0.0 {
+        url.push_str(&format!("&duration={}", duration.round() as i64));
+    }
+    let headers = format!("X-Client-ID: {client_id}\r\n");
+    let (status, body) = crate::subs::http_get_h(&url, 1024 * 1024, &headers)?;
+    if status != 200 {
+        return Err(format!("LiriQo HTTP {status}"));
+    }
+    parse_liriqo(&String::from_utf8_lossy(&body), duration).ok_or_else(|| "LiriQo: no match".to_string())
+}
+
+/// Slice of the first JSON array in `s` (bracket balancing, string-aware).
+fn array_slice(s: &str) -> Option<&str> {
+    let start = s.find('[')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for i in start..bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' => in_str = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&s[start..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_liriqo(text: &str, duration: f64) -> Option<Lyrics> {
+    if json_number(text, "matchScore").unwrap_or(0.0) < 0.6 {
+        return None;
+    }
+    let primary_at = text.find("\"primary\"")?;
+    let primary = &text[primary_at..];
+    if let Some(timed_at) = primary.find("\"timed\"") {
+        let arr = array_slice(&primary[timed_at..]).unwrap_or("");
+        let mut lines: Vec<(f64, String)> = Vec::new();
+        for obj in split_objects(arr) {
+            // Only top-level timed entries carry start+text before any
+            // nested words[]; split_objects returns outermost first.
+            let (Some(start), Some(txt)) = (json_number(&obj, "start"), json_string(&obj, "text")) else {
+                continue;
+            };
+            if txt.trim().is_empty() {
+                continue;
+            }
+            lines.push((start / 1000.0, txt.trim().to_string()));
+            if lines.len() > 400 {
+                break;
+            }
+        }
+        lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        lines.dedup_by(|a, b| (a.0 - b.0).abs() < 0.01 && a.1 == b.1);
+        // Reject a wildly wrong-length match (live/remix mismatch).
+        let last = lines.last().map(|l| l.0).unwrap_or(0.0);
+        if lines.len() >= 4 && (duration <= 0.0 || last < duration + 60.0) {
+            let raw = lines
+                .iter()
+                .map(|(t, s)| format!("[{:02}:{:05.2}]{}", (*t as i64) / 60, t % 60.0, s))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(Lyrics { lines, synced: true, raw });
+        }
+    }
+    let plain = json_string(primary, "plain")?;
+    parse(&plain)
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// KapanLagi Lirik: plain lyrics, broad Indonesian catalogue.
+/// https://lirik.kapanlagi.com/artis/{artist}/{title}/
+fn fetch_kapanlagi(artist: &str, title: &str) -> Result<Lyrics, String> {
+    let (a, t) = (slug(artist), slug(title));
+    if a.is_empty() || t.is_empty() {
+        return Err("no artist/title".into());
+    }
+    let url = format!("https://lirik.kapanlagi.com/artis/{a}/{t}/");
+    let (status, body) = crate::subs::http_get(&url, 1024 * 1024)?;
+    if status != 200 {
+        return Err(format!("KapanLagi HTTP {status}"));
+    }
+    parse_kapanlagi(&String::from_utf8_lossy(&body)).ok_or_else(|| "KapanLagi: no lyrics".to_string())
+}
+
+fn parse_kapanlagi(html: &str) -> Option<Lyrics> {
+    // Each lyric line is an element with class lirik-line.
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("lirik-line") {
+        rest = &rest[at..];
+        let Some(gt) = rest.find('>') else { break };
+        rest = &rest[gt + 1..];
+        let Some(lt) = rest.find('<') else { break };
+        let txt = decode_entities(rest[..lt].trim());
+        if !txt.is_empty() {
+            lines.push(txt);
+        }
+        rest = &rest[lt..];
+        if lines.len() > 300 {
+            break;
+        }
+    }
+    if lines.len() < 4 {
+        return None;
+    }
+    let raw = lines.join("\n");
+    parse(&raw)
+}
+
+fn decode_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+}
+
 /// Fetch from LRCLIB: exact signature first, then search fallback.
-/// Returns Err(message) when nothing usable was found.
-pub fn fetch(artist: &str, title: &str, album: &str, duration: f64) -> Result<Lyrics, String> {
+fn fetch_lrclib(artist: &str, title: &str, album: &str, duration: f64) -> Result<Lyrics, String> {
     if title.trim().is_empty() {
         return Err("No track title".into());
     }
@@ -308,6 +483,26 @@ mod tests {
     fn filename_guess() {
         let (a, t) = parse_filename(Path::new("01. Toto - Africa (Remaster).mp3"));
         assert_eq!((a.as_str(), t.as_str()), ("Toto", "Africa"));
+    }
+
+    #[test]
+    fn liriqo_timed_and_slug() {
+        let j = r#"{"matchScore":1.0,"primary":{"plain":"a\nb","timed":[{"id":1,"text":"first","start":1000,"end":2000,"words":[{"text":"first","start":1000}]},{"id":2,"text":"second","start":3000,"end":4000,"words":[]},{"id":3,"text":"third","start":5000,"end":6000,"words":[]},{"id":4,"text":"fourth","start":7000,"end":8000,"words":[]}],"words":[{"text":"first","start":1000}]}}"#;
+        let l = parse_liriqo(j, 200.0).unwrap();
+        assert!(l.synced);
+        assert_eq!(l.lines.len(), 4);
+        assert!((l.lines[1].0 - 3.0).abs() < 0.01);
+        assert_eq!(slug("Dewa 19"), "dewa-19");
+        assert_eq!(slug("Aku Disini Untukmu!"), "aku-disini-untukmu");
+    }
+
+    #[test]
+    fn kapanlagi_lines() {
+        let h = "<div class=\"col-lirik lyric-body\"><p class=\"lirik-line lirik_line\">one &amp; two</p><p class=\"lirik-line\">three</p><p class=\"lirik-line\">four</p><p class=\"lirik-line\">five</p></div>";
+        let l = parse_kapanlagi(h).unwrap();
+        assert!(!l.synced);
+        assert_eq!(l.lines[0].1, "one & two");
+        assert_eq!(l.lines.len(), 4);
     }
 
     #[test]

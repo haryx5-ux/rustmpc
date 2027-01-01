@@ -77,7 +77,10 @@ download it beside the video as `<name>.<lang>.srt` and select it.
 
 **Lyrics on play** (Settings toggle, on by default): when a song
 starts, RustMPC looks for a `.lrc` file beside it, otherwise fetches
-time-synced lyrics from [LRCLIB](https://lrclib.net) (free, no API
+time-synced lyrics from [LRCLIB](https://lrclib.net), then
+[LiriQo](https://github.com/AlFarrizi-Studio/LiriQo) and
+[KapanLagi Lirik](https://lirik.kapanlagi.com) for Indonesian songs
+(all free, no API
 key) using the track's title/artist/album/duration, shows them on the
 music screen with the current line highlighted, and saves the `.lrc`
 beside the song for offline use. Set `lyrics_auto=no` to disable.
@@ -120,7 +123,7 @@ RustMPC has no telemetry, no accounts, no self-update. The only network
 requests it ever makes are subtitle searches/downloads (manual, or
 auto-download on play if enabled), sent to SubDL (your own API key)
 and SubtitleCat; they contain the file name / title and year only.
-Lyrics lookups go to LRCLIB with the track title/artist/album/duration.
+Lyrics lookups go to LRCLIB, LiriQo or KapanLagi Lirik with the track title/artist/album/duration.
 Everything else stays on your machine. Removing it: delete the
 folder; run `rustmpc.exe --uninstall` first to remove the "Open with"
 registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete
