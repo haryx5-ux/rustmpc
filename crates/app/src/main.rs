@@ -141,6 +141,8 @@ pub struct App {
     mirrored: bool,
     frame_mode: u8,
     ar_diff: bool,
+    flipped: bool,
+    stereo: u8,
     on_top: bool,
     mini: bool,
     pre_mini_rect: Rect,
@@ -1290,6 +1292,55 @@ impl App {
                 });
             }
             Action::FrameSize(factor) => self.resize_to_video(factor),
+            Action::PnS(code) => {
+                // Codes match the SubMenu(10) rows / Numpad shortcuts.
+                match code {
+                    0 => { let v = self.player().pns_zoom(0.1); self.toast(format!("Size {:.0}%", 2f64.powf(v) * 100.0)); }
+                    1 => { let v = self.player().pns_zoom(-0.1); self.toast(format!("Size {:.0}%", 2f64.powf(v) * 100.0)); }
+                    2 => { let v = self.player().pns_scale_axis(true, 1.05); self.toast(format!("Width {:.0}%", v * 100.0)); }
+                    3 => { let v = self.player().pns_scale_axis(true, 1.0 / 1.05); self.toast(format!("Width {:.0}%", v * 100.0)); }
+                    4 => { let v = self.player().pns_scale_axis(false, 1.05); self.toast(format!("Height {:.0}%", v * 100.0)); }
+                    5 => { let v = self.player().pns_scale_axis(false, 1.0 / 1.05); self.toast(format!("Height {:.0}%", v * 100.0)); }
+                    6 => { self.player().pns_pan(0.02, 0.0); self.toast("Move right".into()); }
+                    7 => { self.player().pns_pan(-0.02, 0.0); self.toast("Move left".into()); }
+                    8 => { self.player().pns_pan(0.0, -0.02); self.toast("Move up".into()); }
+                    9 => { self.player().pns_pan(0.0, 0.02); self.toast("Move down".into()); }
+                    10 => { self.player().pns_center(); self.toast("Center".into()); }
+                    11 => {
+                        self.flipped = !self.flipped;
+                        self.player().apply_video_filters(self.mirrored, self.flipped, self.stereo);
+                        self.toast(if self.flipped { "Flip vertically on".into() } else { "Flip vertically off".into() });
+                    }
+                    12 => {
+                        self.player().set_aspect_override("16:9");
+                        self.toast("Scale to 16:9 TV".into());
+                    }
+                    13 => {
+                        // Fill the window (crop), aspect back to auto.
+                        self.player().set_aspect_override("-1");
+                        self.frame_mode = 4;
+                        self.player().set_frame_mode(4);
+                        self.toast("Zoom to Widescreen".into());
+                    }
+                    14 => {
+                        self.player().set_aspect_override("21:9");
+                        self.frame_mode = 4;
+                        self.player().set_frame_mode(4);
+                        self.toast("Zoom to Ultra-Widescreen".into());
+                    }
+                    15 | 16 => {
+                        let want = if code == 15 { 1 } else { 2 };
+                        self.stereo = if self.stereo == want { 0 } else { want };
+                        self.player().apply_video_filters(self.mirrored, self.flipped, self.stereo);
+                        self.toast(match self.stereo {
+                            1 => "3D SBS > 2D".into(),
+                            2 => "3D TB > 2D".into(),
+                            _ => "3D off".into(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
             Action::Rotate => {
                 self.player().rotate_by(90);
                 self.toast(format!("Rotate {}°", self.player().rotate_deg()));
@@ -1331,7 +1382,7 @@ impl App {
             }
             Action::ToggleMirror => {
                 self.mirrored = !self.mirrored;
-                self.player().set_mirror(self.mirrored);
+                self.player().apply_video_filters(self.mirrored, self.flipped, self.stereo);
                 self.toast(if self.mirrored { "Mirror on".into() } else { "Mirror off".into() });
             }
             Action::ToggleOnTop => {
@@ -2633,6 +2684,38 @@ impl App {
                 return true;
             }
         }
+        // PnS Numpad shortcuts + Alt+X (Alt arrives via WM_SYSKEYDOWN,
+        // routed here by every window proc). Numpad 0-9 = 0x60..=0x69.
+        let alt = key_down(VK_MENU as i32);
+        if alt && vk == 0x58 {
+            self.handle_action(Action::Close);
+            return true;
+        }
+        let pns_action = match (ctrl, alt, vk) {
+            (false, false, 0x69) => Some(Action::PnS(0)),
+            (false, false, 0x61) => Some(Action::PnS(1)),
+            (false, false, 0x66) => Some(Action::PnS(2)),
+            (false, false, 0x64) => Some(Action::PnS(3)),
+            (false, false, 0x68) => Some(Action::PnS(4)),
+            (false, false, 0x62) => Some(Action::PnS(5)),
+            (true, false, 0x66) => Some(Action::PnS(6)),
+            (true, false, 0x64) => Some(Action::PnS(7)),
+            (true, false, 0x68) => Some(Action::PnS(8)),
+            (true, false, 0x62) => Some(Action::PnS(9)),
+            (true, false, 0x65) => Some(Action::PnS(10)),
+            (false, true, 0x63) => Some(Action::Rotate),
+            (false, true, 0x61) => Some(Action::RotateBack),
+            (false, true, 0x62) => Some(Action::PnS(11)),
+            (false, true, 0x66) => Some(Action::ToggleMirror),
+            _ => None,
+        };
+        if let Some(action) = pns_action {
+            self.handle_action(action);
+            self.show_controls();
+            self.needs_repaint = true;
+            self.flush();
+            return true;
+        }
         let handled = match vk {
             VK_SPACE | 0x4B => {
                 self.handle_action(Action::PlayPause);
@@ -3695,6 +3778,8 @@ impl App {
                 mirrored: self.mirrored,
                 frame_mode: self.frame_mode,
                 ar_diff: self.ar_diff,
+                flipped: self.flipped,
+                stereo: self.stereo,
                 on_top: self.on_top,
                 mini: self.mini,
                 audio_delay,
@@ -5171,7 +5256,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
             if app.handle_key(wp, ctrl, shift) {
@@ -5303,7 +5388,7 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             chain_video(app, hwnd, msg, wp, lp)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
             if app.handle_key(wp, ctrl, shift) {
@@ -5450,7 +5535,7 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             app.flush();
             0
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
             if app.handle_key(wp, ctrl, shift) {
@@ -5583,7 +5668,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let ctrl = key_down(VK_CONTROL as i32);
             let shift = key_down(VK_SHIFT as i32);
             if app.handle_key(wp, ctrl, shift) {
@@ -5998,6 +6083,8 @@ fn main() {
             mirrored: false,
             frame_mode: 0,
             ar_diff: false,
+            flipped: false,
+            stereo: 0,
             on_top: false,
             mini: false,
             pre_mini_rect: Rect::default(),

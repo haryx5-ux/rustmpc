@@ -444,9 +444,51 @@ impl Player {
     pub fn rotate_deg(&self) -> i64 {
         self.prop_i64("video-rotate").rem_euclid(360)
     }
-    /// Mirror the picture left-right via the `mirror` video filter.
-    pub fn set_mirror(&self, on: bool) {
-        self.set_prop("vf", if on { "mirror" } else { "" });
+    /// Rebuild the whole `vf` chain from the PnS toggles so mirror,
+    /// flip and 3D-to-2D never overwrite each other. `stereo`:
+    /// 0 = off, 1 = side-by-side to mono, 2 = top-bottom to mono
+    /// (ffmpeg stereo3d, left eye kept).
+    pub fn apply_video_filters(&self, mirror: bool, flip: bool, stereo: u8) {
+        let mut chain: Vec<&str> = Vec::new();
+        match stereo {
+            1 => chain.push("stereo3d=sbsl:ml"),
+            2 => chain.push("stereo3d=tbl:ml"),
+            _ => {}
+        }
+        if mirror {
+            chain.push("mirror");
+        }
+        if flip {
+            chain.push("vflip");
+        }
+        self.set_prop("vf", &chain.join(","));
+    }
+    /// PnS Increase/Decrease Size: mpv video-zoom is log2 scale.
+    pub fn pns_zoom(&self, delta: f64) -> f64 {
+        let v = (self.prop_f64("video-zoom") + delta).clamp(-2.0, 3.0);
+        self.set_prop("video-zoom", &format!("{v:.4}"));
+        v
+    }
+    /// PnS Increase/Decrease Width (x) or Height (y) only.
+    pub fn pns_scale_axis(&self, x_axis: bool, factor: f64) -> f64 {
+        let key = if x_axis { "video-scale-x" } else { "video-scale-y" };
+        let cur = self.prop_f64(key);
+        let cur = if cur <= 0.0 { 1.0 } else { cur };
+        let v = (cur * factor).clamp(0.25, 4.0);
+        self.set_prop(key, &format!("{v:.4}"));
+        v
+    }
+    /// PnS Move: mpv video-pan-x/y, +x right, +y down.
+    pub fn pns_pan(&self, dx: f64, dy: f64) -> (f64, f64) {
+        let x = (self.prop_f64("video-pan-x") + dx).clamp(-1.0, 1.0);
+        let y = (self.prop_f64("video-pan-y") + dy).clamp(-1.0, 1.0);
+        self.set_prop("video-pan-x", &format!("{x:.4}"));
+        self.set_prop("video-pan-y", &format!("{y:.4}"));
+        (x, y)
+    }
+    pub fn pns_center(&self) {
+        self.set_prop("video-pan-x", "0");
+        self.set_prop("video-pan-y", "0");
     }
     pub fn screenshot(&self) {
         self.cmd(&["screenshot"]);
