@@ -483,16 +483,9 @@ impl App {
         let dur = if self.info.duration > 0.0 { self.info.duration } else { self.player().duration() };
         self.lyrics_done.insert(path.clone());
         self.set_sub_notice("Searching lyrics\u{2026}".into(), 0);
-        // Stable per-install identifier for LiriQo's X-Client-ID
-        // (an identifier, not a secret): FNV-1a of the config dir.
-        let client_id = {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in settings::config_dir().to_string_lossy().to_ascii_lowercase().bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            format!("rustmpc-{h:016x}")
-        };
+        // Stable per-install identifier for LiriQo's X-Client-ID: random
+        // and stored locally, not derived from the config path.
+        let client_id = settings::client_id();
         let (tx, rx) = std::sync::mpsc::channel();
         self.lyrics_rx = Some(rx);
         std::thread::spawn(move || {

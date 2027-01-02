@@ -271,3 +271,52 @@ pub fn find_libmpv(settings: &Settings) -> String {
     }
     String::new()
 }
+
+/// Stable per-install identifier for LiriQo's X-Client-ID. Stored in
+/// `<config>/client_id` and created with OS-seeded randomness; it is not
+/// derived from the user name or the config path.
+pub fn client_id() -> String {
+    load_or_create_client_id(&config_dir())
+}
+
+fn load_or_create_client_id(dir: &std::path::Path) -> String {
+    let path = dir.join("client_id");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if !s.is_empty()
+            && s.len() <= 64
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return s;
+        }
+    }
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.write_u128(nanos);
+    h.write_u32(std::process::id());
+    let id = format!("rustmpc-{:016x}", h.finish());
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, &id);
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_id_is_generated_once_and_reused() {
+        let dir = std::env::temp_dir().join(format!("rustmpc-client-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = load_or_create_client_id(&dir);
+        assert!(a.starts_with("rustmpc-") && a.len() == 24, "{a}");
+        let b = load_or_create_client_id(&dir);
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read_to_string(dir.join("client_id")).unwrap().trim(), a);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
