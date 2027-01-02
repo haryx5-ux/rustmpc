@@ -1,6 +1,6 @@
 [package]
 name = "rustmpc"
-version = "0.5.3-h"
+version = "0.5.3-i"
 edition = "2021"
 description = "RustMPC — sleek Windows media player, MPC-class efficiency"
 

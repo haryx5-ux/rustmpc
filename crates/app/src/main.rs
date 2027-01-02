@@ -1949,6 +1949,12 @@ impl App {
         self.home_folder_expanded.resize(self.library.folders.len(), false);
     }
 
+    /// Windowed Home shows only the center hero card; maximized and
+    /// fullscreen keep the full 3x2 grid. Mini counts as windowed.
+    fn home_center_only(&self) -> bool {
+        !self.fullscreen && unsafe { IsZoomed(self.main_wnd) == 0 }
+    }
+
     fn home_view_ref(&self) -> HomeView<'_> {
         HomeView {
             entries: &self.library.entries,
@@ -1962,6 +1968,7 @@ impl App {
             hover: self.home_hover,
             scroll: self.home_scroll,
             playing: !self.idle,
+            center_only: self.home_center_only(),
         }
     }
 
@@ -4056,6 +4063,7 @@ impl App {
                         hover: self.home_hover,
                         scroll: self.home_scroll,
                         playing: !self.idle,
+                        center_only: self.home_center_only(),
                     })
                 } else {
                     None

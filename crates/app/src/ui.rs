@@ -160,6 +160,10 @@ pub struct HomeView<'a> {
     pub hover: Option<HomeHit>,
     pub scroll: f32,
     pub playing: bool,
+    /// Windowed (not maximized, not fullscreen): show only the center hero
+    /// card, sized to the window, instead of the 3x2 grid that overlaps in
+    /// a small window.
+    pub center_only: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3080,6 +3084,16 @@ fn home_areas(w: f32, h: f32) -> [(f32, f32, f32, f32); 6] {
     out
 }
 
+/// Center hero card for the windowed Home: as large as the window allows
+/// (capped so it still reads as one mockup card), never overflowing it.
+/// Shared by drawing and hit-testing via home_layout/draw_home.
+fn home_center_area(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let pad = if w < 560.0 || h < 420.0 { 14.0 } else { 22.0 };
+    let aw = (w - pad * 2.0).clamp(280.0, 560.0).min((w - 16.0).max(240.0));
+    let ah = (h - pad * 2.0).clamp(300.0, 560.0).min((h - 16.0).max(240.0));
+    ((w - aw) / 2.0, (h - ah) / 2.0, aw, ah)
+}
+
 /// Soft radial glow built from stacked translucent circles.
 fn home_glow(g: &mut Gfx, cx: f32, cy: f32, radius: f32, c: Color, strength: f32) {
     let steps = 18usize;
@@ -3206,6 +3220,16 @@ fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, 
     if view.playing {
         hits.push((HomeHit::Close, w - 52.0, 8.0, 36.0, 36.0));
     }
+    if view.center_only {
+        // Windowed Home: hero buttons only, from the same centered card
+        // draw_home renders.
+        let (x, y, aw, ah) = home_center_area(w, h);
+        let (_header_h, _banner, btns) = home_hero_geom(x, y, aw, ah);
+        for (hit, r) in [HomeHit::OpenFile, HomeHit::OpenFolder, HomeHit::StreamUrl, HomeHit::LoadPlaylist].iter().zip(btns.iter()) {
+            hits.push((*hit, r.0, r.1, r.2, r.3));
+        }
+        return hits;
+    }
     // 1. Continue Watching: recent files as rows.
     let (x, y, aw, ah) = a[0];
     let rows = (((ah - 64.0) / 58.0).floor() as usize).clamp(1, 6);
@@ -3262,6 +3286,9 @@ pub fn home_hit(view: &HomeView, w: f32, h: f32, x: f32, y: f32) -> Option<HomeH
 /// Library entry indices whose rows are on screen (thumbnail requests).
 pub fn home_visible_entries(view: &HomeView, _w: f32, _h: f32) -> Vec<usize> {
     let mut out = Vec::new();
+    if view.center_only {
+        return out;
+    }
     for r in view.recent.iter().take(6) {
         if let Some(pos) = view.entries.iter().position(|e| e.path == r.path) {
             out.push(pos);
@@ -3392,7 +3419,13 @@ fn draw_home_hero(g: &mut Gfx, area: (f32, f32, f32, f32), view: &HomeView) {
         ("M3U8", 102.0, 4.0),
         ("SRT", 47.0, 22.0),
     ];
+    // Chips need room around the orb; in a short/narrow banner they would
+    // collide with the captions, so they drop out instead of overlapping.
+    let show_chips = bw >= 340.0 && bh >= 108.0;
     for (label, dx, dy) in chips {
+        if !show_chips {
+            break;
+        }
         let ccx = ox + dx * s * hx;
         let ccy = oy + dy * vs;
         let tw = g.text_w(label, 9.0, W_SEMI);
@@ -3415,8 +3448,11 @@ fn draw_home_hero(g: &mut Gfx, area: (f32, f32, f32, f32), view: &HomeView) {
 
     // Banner captions.
     let title_size = if compact { 12.5 } else { 14.0 };
-    g.text(cx, by + bh - 40.0, "Drag & Drop Media Here to Play", title_size, W_SEMI, Color::WHITE, Align::Center);
-    g.text(cx, by + bh - 21.0, "Or browse local video, audio, playlists, and subtitles", 10.5, W_REG, HOME_DIM, Align::Center);
+    let title_y = if bh >= 96.0 { by + bh - 40.0 } else { by + bh - 24.0 };
+    g.text(cx, title_y, "Drag & Drop Media Here to Play", title_size, W_SEMI, Color::WHITE, Align::Center);
+    if bh >= 96.0 {
+        g.text(cx, by + bh - 21.0, "Or browse local video, audio, playlists, and subtitles", 10.5, W_REG, HOME_DIM, Align::Center);
+    }
 
     // Glossy action buttons (2x2): primary "Open File" + three glass buttons.
     let labels: [(&str, bool, bool); 4] = [
@@ -3436,7 +3472,7 @@ fn draw_home_hero(g: &mut Gfx, area: (f32, f32, f32, f32), view: &HomeView) {
             view.hover == Some(button_hits[i]),
             if compact { 12.0 } else { 13.0 },
         );
-        if *soon {
+        if *soon && r.2 >= 180.0 {
             home_soon_badge(g, r.0 + r.2 - 50.0, r.1 + r.3 / 2.0);
         }
     }
@@ -3454,6 +3490,22 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
     let a = home_areas(w, h);
     let hits = home_layout(view, w, h);
     let rect_of = |hit: HomeHit| hits.iter().find(|(x, ..)| *x == hit).map(|(_, x, y, rw, rh)| (*x, *y, *rw, *rh));
+
+    if view.center_only {
+        // Windowed (not maximized/fullscreen): only the middle hero card,
+        // centered and sized to the window so logo, chips, captions and
+        // buttons never overlap. The 3x2 grid returns on maximize/fullscreen.
+        draw_home_hero(g, home_center_area(w, h), view);
+        if let Some(r) = rect_of(HomeHit::Close) {
+            if view.hover == Some(HomeHit::Close) {
+                g.fill_rect(r.0, r.1, r.2, r.3, white_a(18), 8.0);
+            }
+            let (cx, cy) = (r.0 + 18.0, r.1 + 18.0);
+            g.line(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, HOME_TEXT, 1.6);
+            g.line(cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, HOME_TEXT, 1.6);
+        }
+        return;
+    }
 
     // 1. Continue Watching (recent files)
     home_panel(g, a[0], "Continue Watching");
