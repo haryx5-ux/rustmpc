@@ -15,6 +15,10 @@ work.
 
 > Beta (v0.5.3). Windows 10/11 x64 only. Expect rough edges; issues welcome.
 
+Windows **SMTC** (media flyout, media keys, taskbar/launcher status) works out of
+the box. Optional **Discord Rich Presence** shows the playing title on your
+Discord profile — see [Discord Rich Presence](#discord-rich-presence-optional).
+
 ## Screenshots
 
 Video playback — frameless glass controls, seek bar, info chips, hardware
@@ -110,6 +114,9 @@ RustMPC rebuilds that formula in Rust on top of libmpv:
 - Scroll on the seek bar seeks (step configurable, default 10 s);
   scroll on volume adjusts volume
 - Taskbar overlay badge: green play / amber pause, like MPC
+- Windows **SMTC**: media flyout, media keys and status in taskbar/launcher apps
+- Optional **Discord Rich Presence**: playing title, artist/album or "Video",
+  live progress timer, "Paused" state
 - Windows "Open with" registration (per-user); `--uninstall` removes it
 - Follows the rustyfiles appearance file (`look.json` accent) when installed
   as a rustyfiles add-on; otherwise uses the Windows accent colour
@@ -152,6 +159,32 @@ or beside the file, RustMPC searches in the background, downloads the
 best match and activates it — progress shows in the status pill above
 the info chips. Turn it off in Settings, or set `subs_auto=no`.
 
+## Discord Rich Presence (optional)
+
+RustMPC can show what you are playing on your Discord profile. It talks to the
+local Discord desktop client only (named pipe `discord-ipc-0..9`); nothing is
+sent to the internet. It is **off until you add your own Discord application
+ID** (a free 1-minute setup, like the SubDL key):
+
+1. Open <https://discord.com/developers/applications> and click **New
+   Application**. Name it `RustMPC` (that name is what Discord shows as
+   "Playing …").
+2. Copy the **Application ID** (a long number) from the General Information
+   page.
+3. Close RustMPC, open `%APPDATA%\RustMPC\settings.txt`, and set:
+
+   ```ini
+   discord_rpc=yes
+   discord_app_id=YOUR_APPLICATION_ID
+   ```
+
+4. Start RustMPC and play something. Discord shows the title, the
+   artist/album (or "Video"), a progress timer while playing, and "Paused"
+   when paused. Turn it off with `discord_rpc=no`.
+
+No images or uploaded assets are needed. If Discord is not running, the client
+ID is empty, or Discord restarts, RustMPC keeps playing and reconnects quietly.
+
 ## Download
 
 Grab `rustmpc-<version>-x64.zip` from Releases, unzip anywhere, run
@@ -189,6 +222,9 @@ auto-download on play if enabled), sent to SubDL (your own API key)
 and SubtitleCat; they contain the file name / title and year only.
 Lyrics lookups go to LRCLIB, LiriQo or KapanLagi Lirik with the track
 title/artist/album/duration.
+Discord Rich Presence (when enabled with your own application ID) talks only
+to the local Discord desktop client through its IPC pipe; it makes no network
+requests.
 Everything else stays on your machine. Removing it: delete the
 folder; run `RustMPC.exe --uninstall` first to remove the "Open with"
 registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete

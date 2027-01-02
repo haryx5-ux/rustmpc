@@ -10,6 +10,7 @@ mod playlists;
 mod preview;
 mod settings;
 mod smtc;
+mod discord;
 mod subs;
 mod ui;
 mod win;
@@ -240,6 +241,8 @@ pub struct App {
     lyrics_done: std::collections::HashSet<PathBuf>,
     /// Windows System Media Transport Controls (media flyout / keys).
     smtc: smtc::Smtc,
+    /// Optional Discord Rich Presence (local IPC; needs a Discord app ID).
+    discord: discord::Discord,
 }
 
 enum SubEvent {
@@ -334,6 +337,7 @@ impl App {
             },
         };
         self.smtc.sync(&state);
+        self.discord.sync(&state);
     }
 
     fn toast(&mut self, text: String) {
@@ -6610,11 +6614,14 @@ fn main() {
         lyrics_at: None,
         lyrics_done: std::collections::HashSet::new(),
         smtc: smtc::Smtc::default(),
+        discord: discord::Discord::default(),
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
         let app = &mut *app_ptr;
         app.smtc.init(main_wnd);
+        app.discord
+            .start(app.settings.discord_rpc, app.settings.discord_app_id.clone());
 
         // Apply persisted playback settings.
         app.player().set_volume(app.settings.volume);
@@ -6694,6 +6701,7 @@ fn main() {
             let _ = join.join();
         }
         app.smtc.shutdown();
+        app.discord.shutdown();
         app.overlay = None;
         app.player = None;
         DestroyWindow(popup2_wnd);

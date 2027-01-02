@@ -24,6 +24,10 @@ pub struct Settings {
     pub subs_langs: String,
     pub subs_auto: bool,
     pub lyrics_auto: bool,
+    /// Discord Rich Presence over the local Discord IPC pipe. Needs a
+    /// Discord application ID (Client ID) set in `discord_app_id`.
+    pub discord_rpc: bool,
+    pub discord_app_id: String,
     // Options > Player > General (0.5.3d).
     pub new_player_each_file: bool,
     pub cover_art: bool,
@@ -80,6 +84,8 @@ impl Default for Settings {
             subs_langs: "en,id".into(),
             subs_auto: true,
             lyrics_auto: true,
+            discord_rpc: true,
+            discord_app_id: String::new(),
             new_player_each_file: false,
             cover_art: true,
             title_bar_mode: 0,
@@ -148,6 +154,8 @@ impl Settings {
                 "subs_langs" => s.subs_langs = v.into(),
                 "subs_auto" => s.subs_auto = v == "yes",
                 "lyrics_auto" => s.lyrics_auto = v == "yes",
+                "discord_rpc" => s.discord_rpc = v == "yes",
+                "discord_app_id" => s.discord_app_id = v.into(),
                 "new_player_each_file" => s.new_player_each_file = v == "yes",
                 "cover_art" => s.cover_art = v == "yes",
                 "title_bar_mode" => s.title_bar_mode = v.parse().unwrap_or(0),
@@ -180,7 +188,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\nseekbar_height={}\nshow_chapter_marks={}\ntime_on_seekbar={}\nshow_video_preview={}\npreview_hover_below={}\npreview_width_pct={}\nstatus_video_info={}\nstatus_audio_info={}\nosd_font_size={}\nmouse_click={}\nmouse_double_click={}\nmouse_right_click={}\nmouse_middle_click={}\nmouse_x1_click={}\nmouse_x2_click={}\nmouse_wheel={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\ndiscord_rpc={}\ndiscord_app_id={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\nseekbar_height={}\nshow_chapter_marks={}\ntime_on_seekbar={}\nshow_video_preview={}\npreview_hover_below={}\npreview_width_pct={}\nstatus_video_info={}\nstatus_audio_info={}\nosd_font_size={}\nmouse_click={}\nmouse_double_click={}\nmouse_right_click={}\nmouse_middle_click={}\nmouse_x1_click={}\nmouse_x2_click={}\nmouse_wheel={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -201,6 +209,8 @@ impl Settings {
             self.subs_langs,
             if self.subs_auto { "yes" } else { "no" },
             if self.lyrics_auto { "yes" } else { "no" },
+            if self.discord_rpc { "yes" } else { "no" },
+            self.discord_app_id,
             if self.new_player_each_file { "yes" } else { "no" },
             if self.cover_art { "yes" } else { "no" },
             self.title_bar_mode,
@@ -231,6 +241,7 @@ impl Settings {
             "window_x", "window_y", "window_w", "window_h", "maximized",
             "libmpv_path", "last_folder", "scroll_seek_secs", "library_grid",
             "library_sort", "subdl_api_key", "subs_langs", "subs_auto", "lyrics_auto",
+            "discord_rpc", "discord_app_id",
             "new_player_each_file", "cover_art", "title_bar_mode",
             "remember_file_position", "remember_window", "priority_above_normal",
             "seekbar_height", "show_chapter_marks", "time_on_seekbar",
