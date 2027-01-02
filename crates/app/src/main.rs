@@ -191,6 +191,9 @@ pub struct App {
     lib_thumb_pending: HashSet<u64>,
     pending_resume: Option<f64>,
     current_path: Option<PathBuf>,
+    /// Cover-art cache key for the current audio file: (path, key).
+    /// Metadata is read once per file, not on every tick and repaint.
+    music_cover_cache: Option<(PathBuf, Option<u64>)>,
     suppress_video_click_until: Option<Instant>,
     st_lib_folders: Vec<PathBuf>,
     st_lib_entries: Vec<library::Entry>,
@@ -2224,6 +2227,18 @@ impl App {
         Some(library::cover_key(path, mtime, md.len()))
     }
 
+    /// Cached cover key for `path`: computes metadata once per file.
+    fn music_cover_key_cached(&mut self, path: &std::path::Path) -> Option<u64> {
+        if let Some((p, k)) = &self.music_cover_cache {
+            if p == path {
+                return *k;
+            }
+        }
+        let k = self.music_cover_key(path);
+        self.music_cover_cache = Some((path.to_path_buf(), k));
+        k
+    }
+
     /// Ask the thumbnail worker for the current track's cover art (once).
     fn music_request_cover(&mut self) {
         if !self.settings.cover_art || self.idle {
@@ -2233,7 +2248,7 @@ impl App {
         if !library::is_audio(&path) {
             return;
         }
-        let Some(key) = self.music_cover_key(&path) else { return };
+        let Some(key) = self.music_cover_key_cached(&path) else { return };
         if self.lib_thumbs.contains_key(&key) || self.lib_thumb_pending.contains(&key) {
             return;
         }
@@ -5088,12 +5103,15 @@ impl App {
     }
 
     /// Album-art now-playing screen for audio-only playback.
-    fn paint_music(&self) {
-        let Some(overlay) = self.overlay.as_ref() else { return };
+    fn paint_music(&mut self) {
+        if self.overlay.is_none() {
+            return;
+        }
         let Some(path) = self.current_path.clone() else { return };
+        let ckey = self.music_cover_key_cached(&path);
+        let Some(overlay) = self.overlay.as_ref() else { return };
         let scale = overlay.scale;
         let (title, sub, meta) = self.music_texts(&path);
-        let ckey = self.music_cover_key(&path);
         let cover = ckey
             .and_then(|k| self.lib_thumbs.get(&k).map(|o| (k, o)))
             .and_then(|(k, o)| o.as_ref().map(|(pw, ph, px)| (k, *pw, *ph, px.as_slice())));
@@ -6556,6 +6574,7 @@ fn main() {
             lib_thumb_pending: HashSet::new(),
             pending_resume: None,
             current_path: None,
+            music_cover_cache: None,
             suppress_video_click_until: None,
             st_lib_folders: Vec::new(),
             st_lib_entries: Vec::new(),
