@@ -89,6 +89,10 @@ pub struct App {
     /// eof-reached stays true from the previous file during loadfile,
     /// which otherwise cascades advance_eof (repeat/shuffle bug).
     eof_armed: bool,
+    /// Set while a replay/seek from EOF is in flight. EOF polling pauses
+    /// until mpv reports eof-reached false, so the stale EOF state cannot
+    /// call advance_eof() (skip to next, or swallow the next real EOF).
+    eof_rewind_pending: bool,
     overlay_state: i8,
     pl_show_durations: bool,
     pl_hide_missing: bool,
@@ -235,6 +239,18 @@ pub struct App {
 enum SubEvent {
     SearchDone(subs::SearchOutcome),
     DownloadDone(Result<PathBuf, String>),
+}
+
+/// Tick-level EOF decision: count eof-reached once per file, never during
+/// repeat-one (mpv loops) and never while a rewind from EOF is pending.
+fn eof_should_advance(
+    armed: bool,
+    handled: bool,
+    rewind_pending: bool,
+    eof_reached: bool,
+    repeat_mode: u8,
+) -> bool {
+    armed && !handled && !rewind_pending && eof_reached && repeat_mode != 2
 }
 
 /// A subtitle result belongs to the file it was requested for; apply it
@@ -914,6 +930,7 @@ impl App {
     /// Play playlist[index], skipping missing files in `dir` direction.
     fn play_current_dir(&mut self, dir: i32) {
         self.eof_armed = false;
+        self.eof_rewind_pending = false;
         if self.playlist.is_empty() {
             return;
         }
@@ -1103,6 +1120,16 @@ impl App {
     /// Current file finished: advance per repeat mode. Called from the
     /// END_FILE event and from tick polling eof-reached (keep-open=yes
     /// suppresses END_FILE, so polling is the reliable path).
+    /// Restart playback from 0 at EOF. Disarm EOF handling until mpv
+    /// leaves the EOF state again; otherwise the tick sees the stale
+    /// eof-reached and calls advance_eof().
+    fn rewind_from_eof(&mut self) {
+        self.eof_handled = false;
+        self.eof_armed = false;
+        self.eof_rewind_pending = true;
+        self.player().seek_abs(0.0);
+    }
+
     fn advance_eof(&mut self) {
         if let Some(path) = self.current_path.clone() {
             if let Some(e) = self.library.entry_mut(&path) {
@@ -1235,8 +1262,7 @@ impl App {
                         self.play_current();
                     }
                 } else if self.player().eof_reached() {
-                    self.eof_handled = false;
-                    self.player().seek_abs(0.0);
+                    self.rewind_from_eof();
                     self.player().set_pause(false);
                 } else {
                     self.player().toggle_pause();
@@ -5189,6 +5215,7 @@ impl App {
                 Event::Shutdown => unsafe { PostQuitMessage(0) },
                 Event::FileLoaded => {
                     self.eof_armed = true;
+                    self.eof_rewind_pending = false;
                     if let Some(sub) = self.pending_subtitle.take() {
                         self.player().cmd(&["sub-add", &sub.to_string_lossy(), "select"]);
                     }
@@ -5245,6 +5272,13 @@ impl App {
                 Event::Other(_) => {}
             }
         }
+        // A replay from EOF is done once mpv reports eof-reached false
+        // again; only then re-arm EOF handling for the new end of file.
+        if self.eof_rewind_pending && !self.idle && !self.player().eof_reached() {
+            self.eof_rewind_pending = false;
+            self.eof_armed = true;
+            self.eof_handled = false;
+        }
         // keep-open=yes pauses at EOF without END_FILE: poll eof-reached.
         // Taskbar overlay badge (MPC-style), only on state change.
         let ov: i8 = if self.idle {
@@ -5258,7 +5292,15 @@ impl App {
             self.overlay_state = ov;
             set_taskbar_overlay(self.main_wnd, ov);
         }
-        if !self.idle && self.eof_armed && !self.eof_handled && self.repeat_mode != 2 && self.player().eof_reached() {
+        if !self.idle
+            && eof_should_advance(
+                self.eof_armed,
+                self.eof_handled,
+                self.eof_rewind_pending,
+                self.player().eof_reached(),
+                self.repeat_mode,
+            )
+        {
             self.eof_handled = true;
             self.advance_eof();
         }
@@ -5541,8 +5583,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             app.play_current();
                         }
                     } else if app.player().eof_reached() {
-                        app.eof_handled = false;
-                        app.player().seek_abs(0.0);
+                        app.rewind_from_eof();
                         app.player().set_pause(false);
                     } else {
                         app.player().set_pause(false);
@@ -5732,8 +5773,15 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 1 => {
                     if !app.idle {
                         let step = app.settings.scroll_seek_secs * delta as f64;
+                        if app.player().eof_reached() {
+                            // Seeking away from EOF: pause EOF handling until
+                            // mpv reports eof-reached false, so the stale EOF
+                            // state cannot advance to the next file.
+                            app.eof_handled = false;
+                            app.eof_armed = false;
+                            app.eof_rewind_pending = true;
+                        }
                         app.player().seek_rel(step);
-                        app.eof_handled = false;
                         let pos = app.player().position();
                         app.toast(format!("{} / {}", ui::fmt_time(pos), ui::fmt_time(app.player().duration())));
                     }
@@ -6413,6 +6461,7 @@ fn main() {
             panel_anchor: None,
             eof_handled: false,
             eof_armed: false,
+            eof_rewind_pending: false,
         overlay_state: -1,
             pl_show_durations: true,
             pl_hide_missing: false,
@@ -6640,5 +6689,18 @@ mod tests {
         assert!(!sub_result_matches(Some(a), None, false));
         assert!(!sub_result_matches(None, Some(a), false));
         assert!(!sub_result_matches(Some(a), Some(a), true));
+    }
+
+    #[test]
+    fn eof_tick_ignores_stale_eof_after_rewind() {
+        // Normal EOF after FileLoaded: advance once.
+        assert!(eof_should_advance(true, false, false, true, 0));
+        // Already handled: no second advance.
+        assert!(!eof_should_advance(true, true, false, true, 0));
+        // Rewind from EOF in flight: stale eof-reached must not advance.
+        assert!(!eof_should_advance(false, false, true, true, 0));
+        assert!(!eof_should_advance(true, false, true, true, 0));
+        // Repeat one: mpv loops by itself.
+        assert!(!eof_should_advance(true, false, false, true, 2));
     }
 }
