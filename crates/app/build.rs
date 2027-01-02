@@ -1,5 +1,7 @@
 //! Embed the app icon + version info into RustMPC.exe via rc.exe
 //! (Windows SDK). No extra crates; silently skips if rc.exe is absent.
+//! The version resource is generated from Cargo's package version so the
+//! exe version can never drift from Cargo.toml.
 
 use std::path::PathBuf;
 
@@ -15,18 +17,59 @@ fn find_rc() -> Option<PathBuf> {
     versions.pop().map(|p| p.join("x64").join("rc.exe"))
 }
 
+/// (FILEVERSION "0,5,3,0", full "0.5.3-o") from CARGO_PKG_VERSION.
+fn pkg_version() -> (String, String) {
+    let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let mut nums = [0u32; 4];
+    for (i, part) in ver.split('.').take(4).enumerate() {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        nums[i] = digits.parse().unwrap_or(0);
+    }
+    (
+        format!("{},{},{},{}", nums[0], nums[1], nums[2], nums[3]),
+        ver,
+    )
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/rustmpc.ico");
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     let Some(rc) = find_rc() else {
         println!("cargo:warning=rc.exe not found; exe icon not embedded");
         return;
     };
-    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("app.res");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+    let src = manifest.join("assets").join("app.rc");
+    let template = match std::fs::read_to_string(&src) {
+        Ok(t) => t,
+        Err(_) => {
+            println!("cargo:warning=assets/app.rc not readable; exe icon not embedded");
+            return;
+        }
+    };
+    let (num, ver) = pkg_version();
+    let icon = manifest
+        .join("assets")
+        .join("rustmpc.ico")
+        .to_string_lossy()
+        .replace('\\', "\\\\");
+    let rc_text = template
+        .replace("@VERSION_NUM@", &num)
+        .replace("@VERSION_STR@", &ver)
+        .replace("\"rustmpc.ico\"", &format!("\"{icon}\""));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let rc_path = out_dir.join("app.rc");
+    if std::fs::write(&rc_path, rc_text).is_err() {
+        println!("cargo:warning=cannot write generated app.rc; exe icon not embedded");
+        return;
+    }
+    let out = out_dir.join("app.res");
     let status = std::process::Command::new(rc)
         .args(["/nologo", "/fo"])
         .arg(&out)
-        .arg("assets/app.rc")
+        .arg(&rc_path)
         .status();
     match status {
         Ok(s) if s.success() => {
