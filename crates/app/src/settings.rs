@@ -32,6 +32,18 @@ pub struct Settings {
     pub remember_file_position: bool,
     pub remember_window: bool,
     pub priority_above_normal: bool,
+    // Options > User Interface (0.5.3e).
+    pub seekbar_height: u8,
+    pub show_chapter_marks: bool,
+    /// 0 = Never, 1 = Always, 2 = Hover.
+    pub time_on_seekbar: u8,
+    pub show_video_preview: bool,
+    /// false = above seekbar, true = below seekbar.
+    pub preview_hover_below: bool,
+    pub preview_width_pct: u8,
+    pub status_video_info: bool,
+    pub status_audio_info: bool,
+    pub osd_font_size: u8,
 }
 
 impl Default for Settings {
@@ -63,6 +75,15 @@ impl Default for Settings {
             remember_file_position: true,
             remember_window: true,
             priority_above_normal: false,
+            seekbar_height: 16,
+            show_chapter_marks: true,
+            time_on_seekbar: 2,
+            show_video_preview: true,
+            preview_hover_below: false,
+            preview_width_pct: 25,
+            status_video_info: true,
+            status_audio_info: true,
+            osd_font_size: 18,
         }
     }
 }
@@ -115,6 +136,15 @@ impl Settings {
                 "remember_file_position" => s.remember_file_position = v == "yes",
                 "remember_window" => s.remember_window = v == "yes",
                 "priority_above_normal" => s.priority_above_normal = v == "yes",
+                "seekbar_height" => s.seekbar_height = v.parse().unwrap_or(16),
+                "show_chapter_marks" => s.show_chapter_marks = v == "yes",
+                "time_on_seekbar" => s.time_on_seekbar = v.parse().unwrap_or(2),
+                "show_video_preview" => s.show_video_preview = v == "yes",
+                "preview_hover_below" => s.preview_hover_below = v == "yes",
+                "preview_width_pct" => s.preview_width_pct = v.parse().unwrap_or(25),
+                "status_video_info" => s.status_video_info = v == "yes",
+                "status_audio_info" => s.status_audio_info = v == "yes",
+                "osd_font_size" => s.osd_font_size = v.parse().unwrap_or(18),
                 _ => {}
             }
         }
@@ -125,7 +155,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\nseekbar_height={}\nshow_chapter_marks={}\ntime_on_seekbar={}\nshow_video_preview={}\npreview_hover_below={}\npreview_width_pct={}\nstatus_video_info={}\nstatus_audio_info={}\nosd_font_size={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -152,6 +182,15 @@ impl Settings {
             if self.remember_file_position { "yes" } else { "no" },
             if self.remember_window { "yes" } else { "no" },
             if self.priority_above_normal { "yes" } else { "no" },
+            self.seekbar_height,
+            if self.show_chapter_marks { "yes" } else { "no" },
+            self.time_on_seekbar,
+            if self.show_video_preview { "yes" } else { "no" },
+            if self.preview_hover_below { "yes" } else { "no" },
+            self.preview_width_pct,
+            if self.status_video_info { "yes" } else { "no" },
+            if self.status_audio_info { "yes" } else { "no" },
+            self.osd_font_size,
         );
         // Preserve lines this build does not manage (e.g. a key added
         // by hand or by another version) instead of wiping them.
@@ -162,6 +201,9 @@ impl Settings {
             "library_sort", "subdl_api_key", "subs_langs", "subs_auto", "lyrics_auto",
             "new_player_each_file", "cover_art", "title_bar_mode",
             "remember_file_position", "remember_window", "priority_above_normal",
+            "seekbar_height", "show_chapter_marks", "time_on_seekbar",
+            "show_video_preview", "preview_hover_below", "preview_width_pct",
+            "status_video_info", "status_audio_info", "osd_font_size",
         ];
         let mut text = text;
         if let Ok(old) = std::fs::read_to_string(settings_path()) {

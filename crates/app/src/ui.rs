@@ -678,19 +678,22 @@ pub fn bottom_layout(g: &Gfx, snap: &Snapshot) -> Layout {
     let mut chips: Vec<(String, f32, f32, bool)> = Vec::new();
     if !snap.idle && !snap.music && snap.info.width > 0 {
         let info = snap.info;
-        let mut labels: Vec<String> = vec![format!("{}x{}", info.width, info.height)];
-        let vc = codec_label(&info.video_codec);
-        if !vc.is_empty() {
-            labels.push(vc);
-        }
-        if info.fps > 0.0 {
-            labels.push(format!("{:.3} fps", info.fps));
-        }
-        if info.video_bitrate > 0 {
-            labels.push(format!("{:.1} Mbps", info.video_bitrate as f64 / 1_000_000.0));
+        let mut labels: Vec<String> = Vec::new();
+        if snap.settings.status_video_info {
+            labels.push(format!("{}x{}", info.width, info.height));
+            let vc = codec_label(&info.video_codec);
+            if !vc.is_empty() {
+                labels.push(vc);
+            }
+            if info.fps > 0.0 {
+                labels.push(format!("{:.3} fps", info.fps));
+            }
+            if info.video_bitrate > 0 {
+                labels.push(format!("{:.1} Mbps", info.video_bitrate as f64 / 1_000_000.0));
+            }
         }
         let ac = codec_label(&info.audio_codec);
-        if !ac.is_empty() {
+        if snap.settings.status_audio_info && !ac.is_empty() {
             let ch = match info.audio_channels {
                 1 => " mono",
                 2 => " stereo",
@@ -1296,22 +1299,23 @@ pub fn draw_top(g: &mut Gfx, snap: &Snapshot) {
 
     // OSD pill (volume / toast), below the menu button, lined up with the title.
     if let Some(label) = snap.osd {
-        draw_osd(g, label, snap.osd_frac, snap.osd_volume, snap.muted, 1.0, accent);
+        draw_osd(g, label, snap.osd_frac, snap.osd_volume, snap.muted, 1.0, accent, snap.settings.osd_font_size as f32);
     }
 }
 
-fn draw_osd(g: &mut Gfx, label: &str, frac: Option<f32>, volume: bool, muted: bool, alpha: f32, accent: Color) {
+fn draw_osd(g: &mut Gfx, label: &str, frac: Option<f32>, volume: bool, muted: bool, alpha: f32, accent: Color, font: f32) {
     let (x, y) = (OSD_LEFT, OSD_TOP);
     let white = Color::WHITE.mul(alpha);
     if volume {
-        let lw = g.text_w(label, 17.0, W_SEMI);
+        let fs = (font - 1.0).max(10.0);
+        let lw = g.text_w(label, fs, W_SEMI);
         let w = (lw + 66.0).max(116.0).round();
-        let h = 42.0;
+        let h = font + 24.0;
         glass_box(g, x, y, w, h, 8.0, alpha);
         let mute_k = if muted || frac.unwrap_or(1.0) <= 0.0 { 1.0 } else { 0.0 };
         let big = if frac.unwrap_or(0.0) >= (40.0 / VOL_MAX) as f32 { 1.0 } else { 0.0 };
         icon_volume(g, (x + 26.0, y + h / 2.0 - 3.0), white, big, mute_k);
-        g.text(x + w - 16.0, y + h / 2.0 - 3.0, label, 17.0, W_SEMI, white, Align::Right);
+        g.text(x + w - 16.0, y + h / 2.0 - 3.0, label, fs, W_SEMI, white, Align::Right);
         if let Some(f) = frac {
             let (bl, br, bt) = (x + 14.0, x + w - 14.0, y + h - 10.0);
             g.fill_pill(bl, bt, br - bl, 4.0, white_a((22.0 * alpha) as u8));
@@ -1323,12 +1327,13 @@ fn draw_osd(g: &mut Gfx, label: &str, frac: Option<f32>, volume: bool, muted: bo
             }
         }
     } else {
-        let lw = g.text_w(label, 14.0, W_SEMI);
+        let fs = (font - 4.0).max(10.0);
+        let lw = g.text_w(label, fs, W_SEMI);
         let w = (lw + 44.0).max(96.0).round();
-        let h = 38.0;
+        let h = font + 20.0;
         glass_box(g, x, y, w, h, 8.0, alpha);
         g.fill_circle(x + 17.0, y + h / 2.0, 3.0, accent.mul(alpha));
-        g.text(x + 28.0, y + h / 2.0, label, 14.0, W_SEMI, white, Align::Left);
+        g.text(x + 28.0, y + h / 2.0, label, fs, W_SEMI, white, Align::Left);
     }
 }
 
@@ -1385,7 +1390,7 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
     let shown_frac = if duration > 0.0 { (snap.pos / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
     let frac = snap.drag_frac.unwrap_or(shown_frac);
     let hot = snap.hover == Some(Control::Seek) || dragging;
-    let track_h = if hot { 4.0 } else { 3.0 };
+    let track_h = (snap.settings.seekbar_height as f32 * 0.25).clamp(2.0, 8.0) + if hot { 1.0 } else { 0.0 };
     let (y0, y1) = (seek_y - track_h / 2.0, seek_y + track_h / 2.0);
     g.fill_pill(lay.seek_l, y0, lay.seek_r - lay.seek_l, y1 - y0, TRACK);
     let fill_x = lay.k0 + lay.kw * frac;
@@ -1393,7 +1398,7 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
         g.fill_pill(lay.seek_l, y0, fill_x - lay.seek_l, y1 - y0, accent);
     }
     // Chapter marks: small gaps in the bar.
-    if duration > 0.0 {
+    if duration > 0.0 && snap.settings.show_chapter_marks {
         for ch in &snap.info.chapters {
             let start = ch.time;
             if start > 0.5 && start < duration - 0.5 {
@@ -1415,22 +1420,33 @@ pub fn draw_bottom(g: &mut Gfx, snap: &Snapshot, lay: &Layout) {
         g.text(px, seek_y, &label, 12.5, W_SEMI, white, Align::Center);
     }
 
-    // Hover / drag time preview + chapter title.
+    // Time on seekbar: Always shows the current time above the knob.
     let preview = snap.drag_frac.or(snap.hover_seek);
+    if snap.settings.time_on_seekbar == 1 && duration > 0.0 && preview.is_none() {
+        let txt = fmt_time(snap.pos);
+        let tw = g.text_w(&txt, 12.5, W_REG) + 18.0;
+        let cx = fill_x.clamp(lay.seek_l + tw / 2.0, lay.seek_r - tw / 2.0);
+        tip_frame(g, cx - tw / 2.0, seek_y - 40.0, tw, 24.0, 1.0);
+        g.text(cx, seek_y - 28.0, &txt, 12.5, W_REG, TIP_TEXT, Align::Center);
+    }
+    // Hover / drag time preview + chapter title.
     if let (Some(f), true) = (preview, duration > 0.0) {
         let secs = f as f64 * duration;
+        let show_time = snap.settings.time_on_seekbar != 0;
         let txt = fmt_time(secs);
         let tw = g.text_w(&txt, 12.5, W_REG) + 18.0;
         let cx = (lay.k0 + lay.kw * f).clamp(lay.seek_l + tw / 2.0, lay.seek_r - tw / 2.0);
         let bx = cx - tw / 2.0;
         let by = seek_y - 28.0 - 12.0;
-        tip_frame(g, bx, by, tw, 24.0, 1.0);
-        g.text(cx, by + 12.0, &txt, 12.5, W_REG, TIP_TEXT, Align::Center);
+        if show_time {
+            tip_frame(g, bx, by, tw, 24.0, 1.0);
+            g.text(cx, by + 12.0, &txt, 12.5, W_REG, TIP_TEXT, Align::Center);
+        }
         if let Some(ch) = chapter_at(&snap.info.chapters, secs) {
             let title = ch.title.clone();
             let bw = (g.text_w(&title, 12.5, W_REG) + 19.0).min(240.0);
             let bx2 = (lay.k0 + lay.kw * f - bw / 2.0).clamp(8.0, w - 8.0 - bw);
-            let bottom = by - 5.0;
+            let bottom = if show_time { by - 5.0 } else { seek_y - 16.0 };
             tip_frame(g, bx2, bottom - 24.0, bw, 24.0, 1.0);
             let elided = g.elide(&title, 12.5, W_REG, bw - 18.0);
             g.text(bx2 + bw / 2.0, bottom - 12.0, &elided, 12.5, W_REG, TIP_TEXT, Align::Center);
@@ -1934,6 +1950,17 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows.push(item("Remember file position", "", st.remember_file_position, Action::Opt(3)));
             rows.push(item("Remember window position and size", "", st.remember_window, Action::Opt(4)));
             rows.push(item("Process priority above normal", "", st.priority_above_normal, Action::Opt(5)));
+            rows.push(RowKind::Sep);
+            rows.push(RowKind::Label("User Interface".into()));
+            rows.push(item("Seekbar height", &format!("{}", st.seekbar_height), false, Action::Opt(6)));
+            rows.push(item("Show chapter marks", "", st.show_chapter_marks, Action::Opt(7)));
+            rows.push(item("Time on seekbar", match st.time_on_seekbar { 1 => "Always", 2 => "Hover", _ => "Never" }, false, Action::Opt(8)));
+            rows.push(item("Show video preview", "", st.show_video_preview, Action::Opt(9)));
+            rows.push(item("Hover position", if st.preview_hover_below { "Below seekbar" } else { "Above seekbar" }, false, Action::Opt(10)));
+            rows.push(item("Preview width", &format!("{}%", st.preview_width_pct), false, Action::Opt(11)));
+            rows.push(item("Status bar: video info", "", st.status_video_info, Action::Opt(12)));
+            rows.push(item("Status bar: audio info", "", st.status_audio_info, Action::Opt(13)));
+            rows.push(item("OSD font size", &format!("{}", st.osd_font_size), false, Action::Opt(14)));
             rows.push(RowKind::Sep);
             rows.push(RowKind::Label("Hardware decoding".into()));
             for mode in HwMode::ALL {

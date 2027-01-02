@@ -1393,6 +1393,43 @@ impl App {
                             "Priority normal".into()
                         });
                     }
+                    6 => {
+                        self.settings.seekbar_height = match self.settings.seekbar_height { 8 => 12, 12 => 16, 16 => 20, 20 => 24, _ => 8 };
+                        self.toast(format!("Seekbar height: {}", self.settings.seekbar_height));
+                    }
+                    7 => {
+                        self.settings.show_chapter_marks = !self.settings.show_chapter_marks;
+                        self.toast(if self.settings.show_chapter_marks { "Chapter marks on".into() } else { "Chapter marks off".into() });
+                    }
+                    8 => {
+                        self.settings.time_on_seekbar = (self.settings.time_on_seekbar + 1) % 3;
+                        self.toast(match self.settings.time_on_seekbar { 1 => "Time on seekbar: Always".into(), 2 => "Time on seekbar: Hover".into(), _ => "Time on seekbar: Never".into() });
+                    }
+                    9 => {
+                        self.settings.show_video_preview = !self.settings.show_video_preview;
+                        if !self.settings.show_video_preview { self.preview_visible = false; }
+                        self.toast(if self.settings.show_video_preview { "Video preview on".into() } else { "Video preview off".into() });
+                    }
+                    10 => {
+                        self.settings.preview_hover_below = !self.settings.preview_hover_below;
+                        self.toast(if self.settings.preview_hover_below { "Hover position: Below seekbar".into() } else { "Hover position: Above seekbar".into() });
+                    }
+                    11 => {
+                        self.settings.preview_width_pct = match self.settings.preview_width_pct { 15 => 20, 20 => 25, 25 => 30, 30 => 40, _ => 15 };
+                        self.toast(format!("Preview width: {}%", self.settings.preview_width_pct));
+                    }
+                    12 => {
+                        self.settings.status_video_info = !self.settings.status_video_info;
+                        self.toast(if self.settings.status_video_info { "Status video info on".into() } else { "Status video info off".into() });
+                    }
+                    13 => {
+                        self.settings.status_audio_info = !self.settings.status_audio_info;
+                        self.toast(if self.settings.status_audio_info { "Status audio info on".into() } else { "Status audio info off".into() });
+                    }
+                    14 => {
+                        self.settings.osd_font_size = match self.settings.osd_font_size { 14 => 16, 16 => 18, 18 => 20, 20 => 24, _ => 14 };
+                        self.toast(format!("OSD font size: {}", self.settings.osd_font_size));
+                    }
                     _ => {}
                 }
                 self.settings.save();
@@ -4171,16 +4208,20 @@ impl App {
             // only when the playlist context menu is not using it).
             let frac = self.drag_frac.or(if self.hover == Some(Control::Seek) { self.hover_seek } else { None });
             let mut preview_painted = false;
-            if self.pl_menu.is_none() {
+            if self.pl_menu.is_none() && self.settings.show_video_preview {
                 if let (Some(f), Some(frame)) = (frac, self.preview_frame.as_ref()) {
                     let cur = self.current_path.as_ref().map(|p| p.to_string_lossy().into_owned());
                     if cur.as_deref() == Some(frame.path.as_str()) && !snap.idle && !snap.music {
-                        let ww = 248.0f32;
-                        let img_h = (232.0 * frame.h as f32 / frame.w.max(1) as f32).clamp(60.0, 240.0);
+                        let ww = (w_log * self.settings.preview_width_pct as f32 / 100.0).clamp(160.0, 420.0);
+                        let img_h = ((ww - 16.0) * frame.h as f32 / frame.w.max(1) as f32).clamp(60.0, 320.0);
                         let wh = img_h + 42.0;
                         let cx = 16.0 + (w_log - 32.0) * f;
                         let x_log = (cx - ww / 2.0).clamp(8.0, (w_log - ww - 8.0).max(8.0));
-                        let y_log = (ch_log - ui::BOTTOM_H - wh - 6.0).max(8.0);
+                        let y_log = if self.settings.preview_hover_below {
+                            (ch_log - ui::SEEK_FROM_BOTTOM + 12.0).min((ch_log - wh - 8.0).max(8.0))
+                        } else {
+                            (ch_log - ui::BOTTOM_H - wh - 6.0).max(8.0)
+                        };
                         let px = origin.x + (x_log * scale).round() as i32;
                         let py = origin.y + (y_log * scale).round() as i32;
                         let (pw, ph, pixels, secs) = (frame.w, frame.h, frame.pixels.clone(), frame.secs);
@@ -4965,6 +5006,9 @@ impl App {
         }
         let frac = self.drag_frac.or(if self.hover == Some(Control::Seek) { self.hover_seek } else { None });
         let Some(f) = frac else { return };
+        if !self.settings.show_video_preview {
+            return;
+        }
         if self.idle || self.is_music() || self.info.duration <= 0.0 {
             return;
         }
