@@ -3261,12 +3261,15 @@ fn home_layout(view: &HomeView, w: f32, h: f32) -> Vec<(HomeHit, f32, f32, f32, 
     }
     hits.push((HomeHit::AddFolder, x + 12.0, y + ah - 56.0, aw - 24.0, 40.0));
     // 6. Settings & more.
-    let (x, y, aw, _ah) = a[5];
+    let (x, y, aw, ah) = a[5];
     let tw = (aw - 36.0) / 2.0;
-    hits.push((HomeHit::Settings, x + 12.0, y + 52.0, tw, 64.0));
-    hits.push((HomeHit::OpenFavorites, x + 24.0 + tw, y + 52.0, tw, 64.0));
-    hits.push((HomeHit::Music, x + 12.0, y + 128.0, tw, 64.0));
-    hits.push((HomeHit::MiniPlayer, x + 24.0 + tw, y + 128.0, tw, 64.0));
+    // Tile height grows with the panel (clamped) so icon + label +
+    // subtitle always fit; draw anchors text to this same rect.
+    let th = ((ah - 76.0) / 2.0).clamp(62.0, 76.0);
+    hits.push((HomeHit::Settings, x + 12.0, y + 52.0, tw, th));
+    hits.push((HomeHit::OpenFavorites, x + 24.0 + tw, y + 52.0, tw, th));
+    hits.push((HomeHit::Music, x + 12.0, y + 64.0 + th, tw, th));
+    hits.push((HomeHit::MiniPlayer, x + 24.0 + tw, y + 64.0 + th, tw, th));
     hits
 }
 
@@ -3652,9 +3655,15 @@ pub fn draw_home(g: &mut Gfx, w: f32, h: f32, view: &HomeView) {
                 HomeHit::Music => NavItem::Music,
                 _ => NavItem::Library,
             };
-            draw_nav_icon(g, icon, r.0 + 24.0, r.1 + 24.0, HOME_ICON);
-            g.text(r.0 + 14.0, r.1 + 46.0, label, 13.5, W_SEMI, HOME_TEXT, Align::Left);
-            g.text(r.0 + 14.0, r.1 + 60.0, sub, 10.5, W_REG, HOME_DIM, Align::Left);
+            // Anchor to tile height: subtitle keeps 14px from the
+            // bottom edge so its line box stays inside the border.
+            let sub_y = r.1 + r.3 - 14.0;
+            let label_y = sub_y - 15.0;
+            draw_nav_icon(g, icon, r.0 + 24.0, label_y - 22.0, HOME_ICON);
+            let label = g.elide(label, 13.5, W_SEMI, r.2 - 28.0);
+            let sub = g.elide(sub, 10.5, W_REG, r.2 - 28.0);
+            g.text(r.0 + 14.0, label_y, &label, 13.5, W_SEMI, HOME_TEXT, Align::Left);
+            g.text(r.0 + 14.0, sub_y, &sub, 10.5, W_REG, HOME_DIM, Align::Left);
             if soon {
                 home_soon_badge(g, r.0 + r.2 - 56.0, r.1 + 20.0);
             }
