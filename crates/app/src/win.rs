@@ -242,6 +242,20 @@ extern "system" {
     pub fn LoadLibraryW(name: *const u16) -> *mut c_void;
     pub fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
     pub fn GetLastError() -> u32;
+    pub fn GetCurrentProcess() -> *mut c_void;
+    pub fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+}
+
+/// Options > General: process priority above normal (or back to normal).
+pub fn apply_process_priority(above_normal: bool) {
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    unsafe {
+        SetPriorityClass(
+            GetCurrentProcess(),
+            if above_normal { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS },
+        );
+    }
 }
 
 #[link(name = "advapi32")]

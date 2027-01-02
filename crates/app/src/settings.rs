@@ -24,6 +24,14 @@ pub struct Settings {
     pub subs_langs: String,
     pub subs_auto: bool,
     pub lyrics_auto: bool,
+    // Options > Player > General (0.5.3d).
+    pub new_player_each_file: bool,
+    pub cover_art: bool,
+    /// 0 = file name only, 1 = full path.
+    pub title_bar_mode: u8,
+    pub remember_file_position: bool,
+    pub remember_window: bool,
+    pub priority_above_normal: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +57,12 @@ impl Default for Settings {
             subs_langs: "en,id".into(),
             subs_auto: true,
             lyrics_auto: true,
+            new_player_each_file: false,
+            cover_art: true,
+            title_bar_mode: 0,
+            remember_file_position: true,
+            remember_window: true,
+            priority_above_normal: false,
         }
     }
 }
@@ -95,6 +109,12 @@ impl Settings {
                 "subs_langs" => s.subs_langs = v.into(),
                 "subs_auto" => s.subs_auto = v == "yes",
                 "lyrics_auto" => s.lyrics_auto = v == "yes",
+                "new_player_each_file" => s.new_player_each_file = v == "yes",
+                "cover_art" => s.cover_art = v == "yes",
+                "title_bar_mode" => s.title_bar_mode = v.parse().unwrap_or(0),
+                "remember_file_position" => s.remember_file_position = v == "yes",
+                "remember_window" => s.remember_window = v == "yes",
+                "priority_above_normal" => s.priority_above_normal = v == "yes",
                 _ => {}
             }
         }
@@ -105,7 +125,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -126,6 +146,12 @@ impl Settings {
             self.subs_langs,
             if self.subs_auto { "yes" } else { "no" },
             if self.lyrics_auto { "yes" } else { "no" },
+            if self.new_player_each_file { "yes" } else { "no" },
+            if self.cover_art { "yes" } else { "no" },
+            self.title_bar_mode,
+            if self.remember_file_position { "yes" } else { "no" },
+            if self.remember_window { "yes" } else { "no" },
+            if self.priority_above_normal { "yes" } else { "no" },
         );
         // Preserve lines this build does not manage (e.g. a key added
         // by hand or by another version) instead of wiping them.
@@ -134,6 +160,8 @@ impl Settings {
             "window_x", "window_y", "window_w", "window_h", "maximized",
             "libmpv_path", "last_folder", "scroll_seek_secs", "library_grid",
             "library_sort", "subdl_api_key", "subs_langs", "subs_auto", "lyrics_auto",
+            "new_player_each_file", "cover_art", "title_bar_mode",
+            "remember_file_position", "remember_window", "priority_above_normal",
         ];
         let mut text = text;
         if let Ok(old) = std::fs::read_to_string(settings_path()) {

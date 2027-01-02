@@ -11,6 +11,7 @@
 use crate::library::{ext_of, fmt_size, thumb_key, Entry as LibEntry};
 use crate::overlay::{Align, Color, Gfx, W_REG, W_SEMI};
 use crate::playlist::Item as PlItemData;
+use crate::settings::Settings;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +39,8 @@ pub enum Action {
     ToggleArDiff,
     /// PnS Frame Adjust item code (see SubMenu(10) rows).
     PnS(u8),
+    /// Options setting code (see Panel::Settings rows).
+    Opt(u8),
     SetHwMode(HwMode),
     Aspect(String),
     Rotate,
@@ -278,6 +281,7 @@ pub struct Snapshot<'a> {
     pub info: &'a MediaInfo,
     /// 0 off, 1 repeat playlist, 2 repeat one, 3 shuffle.
     pub repeat_mode: u8,
+    pub settings: &'a Settings,
     pub scroll_seek_secs: f64,
     pub has_prev: bool,
     pub has_next: bool,
@@ -1920,7 +1924,18 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             PopupModel { width: 300.0, rows }
         }
         Popup::Panel(Panel::Settings) => {
-            let mut rows = vec![RowKind::Title("Settings".into()), RowKind::Label("Hardware decoding".into())];
+            let st = snap.settings;
+            let mut rows = vec![RowKind::Title("Options".into()), RowKind::Label("Player / General".into())];
+            rows.push(item("Open a new player for each media file played", "", st.new_player_each_file, Action::Opt(0)));
+            rows.push(item("Use the same player for each media file played", "", !st.new_player_each_file, Action::Opt(0)));
+            rows.push(item("Enable cover-art support", "", st.cover_art, Action::Opt(1)));
+            rows.push(item("Title bar", if st.title_bar_mode == 1 { "Full path" } else { "File name only" }, false, Action::Opt(2)));
+            rows.push(RowKind::Label("History".into()));
+            rows.push(item("Remember file position", "", st.remember_file_position, Action::Opt(3)));
+            rows.push(item("Remember window position and size", "", st.remember_window, Action::Opt(4)));
+            rows.push(item("Process priority above normal", "", st.priority_above_normal, Action::Opt(5)));
+            rows.push(RowKind::Sep);
+            rows.push(RowKind::Label("Hardware decoding".into()));
             for mode in HwMode::ALL {
                 rows.push(item(mode.label(), "", snap.hw_mode == mode, Action::SetHwMode(mode)));
             }
@@ -1973,7 +1988,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
                 info.video_codec, info.width, info.height, info.fps
             )));
             rows.push(RowKind::Info(format!("Audio: {}", info.audio_codec)));
-            PopupModel { width: 316.0, rows }
+            PopupModel { width: 380.0, rows }
         }
         Popup::SubDownload => {
             let mut rows = vec![RowKind::Title("Download subtitles".into())];

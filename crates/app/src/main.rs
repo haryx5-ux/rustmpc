@@ -813,7 +813,7 @@ impl App {
         let title = if self.idle {
             "RustMPC".to_string()
         } else if let Some(item) = self.playlist.get(self.index) {
-            let name = item.name();
+            let name = if self.settings.title_bar_mode == 1 { item.path.display().to_string() } else { item.name() };
             format!("{name} — RustMPC")
         } else {
             "RustMPC".into()
@@ -1340,6 +1340,64 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Action::Opt(code) => {
+                // Codes match the Panel::Settings rows.
+                match code {
+                    0 => {
+                        self.settings.new_player_each_file = !self.settings.new_player_each_file;
+                        self.toast(if self.settings.new_player_each_file {
+                            "New player for each file (next launch)".into()
+                        } else {
+                            "Same player for each file".into()
+                        });
+                    }
+                    1 => {
+                        self.settings.cover_art = !self.settings.cover_art;
+                        self.toast(if self.settings.cover_art { "Cover-art on".into() } else { "Cover-art off".into() });
+                    }
+                    2 => {
+                        self.settings.title_bar_mode = if self.settings.title_bar_mode == 1 { 0 } else { 1 };
+                        self.set_title();
+                        self.toast(if self.settings.title_bar_mode == 1 {
+                            "Title bar: Full path".into()
+                        } else {
+                            "Title bar: File name only".into()
+                        });
+                    }
+                    3 => {
+                        self.settings.remember_file_position = !self.settings.remember_file_position;
+                        if !self.settings.remember_file_position {
+                            self.pending_resume = None;
+                        }
+                        self.toast(if self.settings.remember_file_position {
+                            "Remember file position on".into()
+                        } else {
+                            "Remember file position off".into()
+                        });
+                    }
+                    4 => {
+                        self.settings.remember_window = !self.settings.remember_window;
+                        self.toast(if self.settings.remember_window {
+                            "Remember window position on".into()
+                        } else {
+                            "Remember window position off".into()
+                        });
+                    }
+                    5 => {
+                        self.settings.priority_above_normal = !self.settings.priority_above_normal;
+                        apply_process_priority(self.settings.priority_above_normal);
+                        self.toast(if self.settings.priority_above_normal {
+                            "Priority above normal".into()
+                        } else {
+                            "Priority normal".into()
+                        });
+                    }
+                    _ => {}
+                }
+                self.settings.save();
+                self.needs_repaint = true;
+                self.flush();
             }
             Action::Rotate => {
                 self.player().rotate_by(90);
@@ -1986,7 +2044,7 @@ impl App {
 
     /// Ask the thumbnail worker for the current track's cover art (once).
     fn music_request_cover(&mut self) {
-        if self.idle {
+        if !self.settings.cover_art || self.idle {
             return;
         }
         let Some(path) = self.current_path.clone() else { return };
@@ -2197,6 +2255,9 @@ impl App {
     /// Persist the resume point of the file currently loaded, if it is
     /// in the library. Near the end counts as finished.
     fn save_resume(&mut self) {
+        if !self.settings.remember_file_position {
+            return;
+        }
         let Some(path) = self.current_path.clone() else { return };
         if self.idle {
             return;
@@ -3757,6 +3818,7 @@ impl App {
                 title: &title,
                 info: &self.info,
                 repeat_mode: self.repeat_mode,
+                settings: &self.settings,
                 scroll_seek_secs: self.settings.scroll_seek_secs,
                 has_prev,
                 has_next,
@@ -4981,7 +5043,7 @@ impl App {
                         }
                     }
                     if let Some(resume) = self.pending_resume.take() {
-                        if dur <= 0.0 || resume < dur - 20.0 {
+                        if self.settings.remember_file_position && (dur <= 0.0 || resume < dur - 20.0) {
                             self.player().seek_abs(resume);
                             self.toast(format!("Resumed at {}", ui::fmt_time(resume)));
                         }
@@ -5825,10 +5887,13 @@ fn main() {
         return;
     }
     let cli = parse_cli();
+    let mut settings = Settings::load();
+    apply_process_priority(settings.priority_above_normal);
     // Single instance: a second launch forwards its files to the running
-    // player and exits. Automation flags and --new-instance bypass this.
+    // player and exits. Automation flags, --new-instance and the
+    // "new player for each file" option bypass this.
     let automation = cli.capture.is_some() || cli.debug.is_some() || cli.selftest;
-    if !cli.new_instance && !automation && !claim_single_instance(&instance_scope()) {
+    if !cli.new_instance && !settings.new_player_each_file && !automation && !claim_single_instance(&instance_scope()) {
         let paths: Vec<String> =
             cli.files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         if forward_to_existing_instance(&paths) {
@@ -5839,7 +5904,6 @@ fn main() {
     }
     register_open_with();
     register_file_associations(false);
-    let mut settings = Settings::load();
     if let Some(hw) = &cli.hwdec {
         settings.hwdec = hw.clone();
     }
@@ -5872,7 +5936,7 @@ fn main() {
             RegisterClassW(&wc);
         }
 
-        let (x, y) = if settings.window_x >= 0 && settings.window_y >= 0 {
+        let (x, y) = if settings.remember_window && settings.window_x >= 0 && settings.window_y >= 0 {
             (settings.window_x, settings.window_y)
         } else {
             (CW_USEDEFAULT, CW_USEDEFAULT)
@@ -5885,8 +5949,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             x,
             y,
-            settings.window_w.max(640),
-            settings.window_h.max(400),
+            if settings.remember_window { settings.window_w.max(640) } else { 1280 },
+            if settings.remember_window { settings.window_h.max(400) } else { 720 },
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             inst,
@@ -6214,7 +6278,7 @@ fn main() {
 
         // Save settings + window placement.
         let app = &mut *app_ptr;
-        if !app.fullscreen && !app.mini {
+        if !app.fullscreen && !app.mini && app.settings.remember_window {
             let mut rc = Rect::default();
             GetWindowRect(main_wnd, &mut rc);
             app.settings.maximized = IsZoomed(main_wnd) != 0;
