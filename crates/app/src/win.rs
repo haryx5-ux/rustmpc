@@ -125,6 +125,7 @@ pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_COPYDATA: u32 = 0x004A;

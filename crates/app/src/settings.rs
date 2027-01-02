@@ -44,6 +44,17 @@ pub struct Settings {
     pub status_video_info: bool,
     pub status_audio_info: bool,
     pub osd_font_size: u8,
+    // Options > Mouse (0.5.3f). Action codes: 0 None, 1 Play/Pause,
+    // 2 Fullscreen, 3 Player Menu, 4 Mute, 5 Stop, 6 Playlist,
+    // 7 Previous, 8 Next.
+    pub mouse_click: u8,
+    pub mouse_double_click: u8,
+    pub mouse_right_click: u8,
+    pub mouse_middle_click: u8,
+    pub mouse_x1_click: u8,
+    pub mouse_x2_click: u8,
+    /// 0 = Volume, 1 = Seek, 2 = None (video area).
+    pub mouse_wheel: u8,
 }
 
 impl Default for Settings {
@@ -84,6 +95,13 @@ impl Default for Settings {
             status_video_info: true,
             status_audio_info: true,
             osd_font_size: 18,
+            mouse_click: 1,
+            mouse_double_click: 2,
+            mouse_right_click: 3,
+            mouse_middle_click: 0,
+            mouse_x1_click: 0,
+            mouse_x2_click: 0,
+            mouse_wheel: 0,
         }
     }
 }
@@ -145,6 +163,13 @@ impl Settings {
                 "status_video_info" => s.status_video_info = v == "yes",
                 "status_audio_info" => s.status_audio_info = v == "yes",
                 "osd_font_size" => s.osd_font_size = v.parse().unwrap_or(18),
+                "mouse_click" => s.mouse_click = v.parse().unwrap_or(1),
+                "mouse_double_click" => s.mouse_double_click = v.parse().unwrap_or(2),
+                "mouse_right_click" => s.mouse_right_click = v.parse().unwrap_or(3),
+                "mouse_middle_click" => s.mouse_middle_click = v.parse().unwrap_or(0),
+                "mouse_x1_click" => s.mouse_x1_click = v.parse().unwrap_or(0),
+                "mouse_x2_click" => s.mouse_x2_click = v.parse().unwrap_or(0),
+                "mouse_wheel" => s.mouse_wheel = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -155,7 +180,7 @@ impl Settings {
         let dir = config_dir();
         let _ = std::fs::create_dir_all(&dir);
         let text = format!(
-            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\nseekbar_height={}\nshow_chapter_marks={}\ntime_on_seekbar={}\nshow_video_preview={}\npreview_hover_below={}\npreview_width_pct={}\nstatus_video_info={}\nstatus_audio_info={}\nosd_font_size={}\n",
+            "volume={}\nmuted={}\nspeed={}\nhwdec={}\nsubtitles_on={}\nsub_lang={}\nwindow_x={}\nwindow_y={}\nwindow_w={}\nwindow_h={}\nmaximized={}\nlibmpv_path={}\nlast_folder={}\nscroll_seek_secs={}\nlibrary_grid={}\nlibrary_sort={}\nsubdl_api_key={}\nsubs_langs={}\nsubs_auto={}\nlyrics_auto={}\nnew_player_each_file={}\ncover_art={}\ntitle_bar_mode={}\nremember_file_position={}\nremember_window={}\npriority_above_normal={}\nseekbar_height={}\nshow_chapter_marks={}\ntime_on_seekbar={}\nshow_video_preview={}\npreview_hover_below={}\npreview_width_pct={}\nstatus_video_info={}\nstatus_audio_info={}\nosd_font_size={}\nmouse_click={}\nmouse_double_click={}\nmouse_right_click={}\nmouse_middle_click={}\nmouse_x1_click={}\nmouse_x2_click={}\nmouse_wheel={}\n",
             self.volume,
             if self.muted { "yes" } else { "no" },
             self.speed,
@@ -191,6 +216,13 @@ impl Settings {
             if self.status_video_info { "yes" } else { "no" },
             if self.status_audio_info { "yes" } else { "no" },
             self.osd_font_size,
+            self.mouse_click,
+            self.mouse_double_click,
+            self.mouse_right_click,
+            self.mouse_middle_click,
+            self.mouse_x1_click,
+            self.mouse_x2_click,
+            self.mouse_wheel,
         );
         // Preserve lines this build does not manage (e.g. a key added
         // by hand or by another version) instead of wiping them.
@@ -204,6 +236,8 @@ impl Settings {
             "seekbar_height", "show_chapter_marks", "time_on_seekbar",
             "show_video_preview", "preview_hover_below", "preview_width_pct",
             "status_video_info", "status_audio_info", "osd_font_size",
+            "mouse_click", "mouse_double_click", "mouse_right_click",
+            "mouse_middle_click", "mouse_x1_click", "mouse_x2_click", "mouse_wheel",
         ];
         let mut text = text;
         if let Ok(old) = std::fs::read_to_string(settings_path()) {

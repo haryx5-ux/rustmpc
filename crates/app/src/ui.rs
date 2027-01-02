@@ -635,6 +635,20 @@ pub struct Layout {
     pub chips: Vec<(String, f32, f32, bool)>,
 }
 
+pub fn mouse_action_label(code: u8) -> &'static str {
+    match code {
+        1 => "Play/Pause",
+        2 => "Fullscreen",
+        3 => "Player Menu",
+        4 => "Mute",
+        5 => "Stop",
+        6 => "Playlist",
+        7 => "Previous",
+        8 => "Next",
+        _ => "None",
+    }
+}
+
 pub fn codec_label(codec: &str) -> String {
     match codec.to_lowercase().as_str() {
         "h264" => "H.264".into(),
@@ -1961,6 +1975,15 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows.push(item("Status bar: video info", "", st.status_video_info, Action::Opt(12)));
             rows.push(item("Status bar: audio info", "", st.status_audio_info, Action::Opt(13)));
             rows.push(item("OSD font size", &format!("{}", st.osd_font_size), false, Action::Opt(14)));
+            rows.push(RowKind::Sep);
+            rows.push(RowKind::Label("Mouse".into()));
+            rows.push(item("Click", mouse_action_label(st.mouse_click), false, Action::Opt(15)));
+            rows.push(item("Double click", mouse_action_label(st.mouse_double_click), false, Action::Opt(16)));
+            rows.push(item("Right click", mouse_action_label(st.mouse_right_click), false, Action::Opt(17)));
+            rows.push(item("Middle click", mouse_action_label(st.mouse_middle_click), false, Action::Opt(18)));
+            rows.push(item("X1 click", mouse_action_label(st.mouse_x1_click), false, Action::Opt(19)));
+            rows.push(item("X2 click", mouse_action_label(st.mouse_x2_click), false, Action::Opt(20)));
+            rows.push(item("Wheel (video area)", match st.mouse_wheel { 1 => "Seek", 2 => "None", _ => "Volume" }, false, Action::Opt(21)));
             rows.push(RowKind::Sep);
             rows.push(RowKind::Label("Hardware decoding".into()));
             for mode in HwMode::ALL {

@@ -1070,6 +1070,22 @@ impl App {
         self.open_home();
     }
 
+    /// Options > Mouse action codes (see settings.rs).
+    fn run_mouse_action(&mut self, code: u8) {
+        match code {
+            1 => self.handle_action(Action::PlayPause),
+            2 => self.toggle_fullscreen(),
+            3 => self.toggle_popup(Popup::Menu),
+            4 => self.handle_action(Action::ToggleMute),
+            5 => self.handle_action(Action::Stop),
+            6 => self.toggle_playlist(),
+            7 => self.handle_action(Action::Prev),
+            8 => self.handle_action(Action::Next),
+            _ => {}
+        }
+        self.needs_repaint = true;
+    }
+
     fn toggle_popup(&mut self, p: Popup) {
         self.close_pl_menu();
         // Bottom-bar/keyboard opens keep the classic right-edge panel.
@@ -1429,6 +1445,16 @@ impl App {
                     14 => {
                         self.settings.osd_font_size = match self.settings.osd_font_size { 14 => 16, 16 => 18, 18 => 20, 20 => 24, _ => 14 };
                         self.toast(format!("OSD font size: {}", self.settings.osd_font_size));
+                    }
+                    15 => { self.settings.mouse_click = (self.settings.mouse_click + 1) % 9; self.toast(format!("Click: {}", ui::mouse_action_label(self.settings.mouse_click))); }
+                    16 => { self.settings.mouse_double_click = (self.settings.mouse_double_click + 1) % 9; self.toast(format!("Double click: {}", ui::mouse_action_label(self.settings.mouse_double_click))); }
+                    17 => { self.settings.mouse_right_click = (self.settings.mouse_right_click + 1) % 9; self.toast(format!("Right click: {}", ui::mouse_action_label(self.settings.mouse_right_click))); }
+                    18 => { self.settings.mouse_middle_click = (self.settings.mouse_middle_click + 1) % 9; self.toast(format!("Middle click: {}", ui::mouse_action_label(self.settings.mouse_middle_click))); }
+                    19 => { self.settings.mouse_x1_click = (self.settings.mouse_x1_click + 1) % 9; self.toast(format!("X1 click: {}", ui::mouse_action_label(self.settings.mouse_x1_click))); }
+                    20 => { self.settings.mouse_x2_click = (self.settings.mouse_x2_click + 1) % 9; self.toast(format!("X2 click: {}", ui::mouse_action_label(self.settings.mouse_x2_click))); }
+                    21 => {
+                        self.settings.mouse_wheel = (self.settings.mouse_wheel + 1) % 3;
+                        self.toast(match self.settings.mouse_wheel { 1 => "Wheel: Seek".into(), 2 => "Wheel: None".into(), _ => "Wheel: Volume".into() });
                     }
                     _ => {}
                 }
@@ -5144,11 +5170,12 @@ impl App {
                 self.info = self.player().media_info();
             }
         }
-        // pending single click (pause) vs double click (fullscreen)
+        // pending single click vs double click (Options > Mouse)
         if let Some(t) = self.pending_single_click {
             if t.elapsed().as_millis() > 260 {
                 self.pending_single_click = None;
-                self.handle_action(Action::PlayPause);
+                let code = self.settings.mouse_click;
+                self.run_mouse_action(code);
             }
         }
         // cursor movement shows controls
@@ -5456,7 +5483,7 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             app.show_controls();
             app.flush();
-            if !app.idle {
+            if !app.idle && app.settings.mouse_click != 0 {
                 app.pending_single_click = Some(Instant::now());
             }
             0
@@ -5466,22 +5493,60 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return 0;
             }
             app.pending_single_click = None;
-            app.toggle_fullscreen();
+            let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            app.menu_pos = (lo_word(lp) as f32 / scale, hi_word(lp) as f32 / scale);
+            let code = app.settings.mouse_double_click;
+            app.run_mouse_action(code);
+            app.flush();
             0
         }
         WM_RBUTTONDOWN => {
             app.show_controls();
             let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
             app.menu_pos = (lo_word(lp) as f32 / scale, hi_word(lp) as f32 / scale);
-            app.toggle_popup(Popup::Menu);
+            let code = app.settings.mouse_right_click;
+            app.run_mouse_action(code);
             app.needs_repaint = true;
             app.flush();
             0
         }
+        WM_MBUTTONDOWN => {
+            app.show_controls();
+            let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            app.menu_pos = (lo_word(lp) as f32 / scale, hi_word(lp) as f32 / scale);
+            let code = app.settings.mouse_middle_click;
+            app.run_mouse_action(code);
+            app.flush();
+            0
+        }
+        WM_XBUTTONDOWN => {
+            app.show_controls();
+            let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            app.menu_pos = (lo_word(lp) as f32 / scale, hi_word(lp) as f32 / scale);
+            let which = ((wp >> 16) & 0xffff) as u16;
+            let code = if which == 2 { app.settings.mouse_x2_click } else { app.settings.mouse_x1_click };
+            app.run_mouse_action(code);
+            app.flush();
+            1
+        }
         WM_MOUSEWHEEL => {
             let delta = wheel_delta(wp);
-            let v = (app.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
-            app.handle_action(Action::SetVolume(v));
+            match app.settings.mouse_wheel {
+                1 => {
+                    if !app.idle {
+                        let step = app.settings.scroll_seek_secs * delta as f64;
+                        app.player().seek_rel(step);
+                        app.eof_handled = false;
+                        let pos = app.player().position();
+                        app.toast(format!("{} / {}", ui::fmt_time(pos), ui::fmt_time(app.player().duration())));
+                    }
+                }
+                2 => {}
+                _ => {
+                    let v = (app.player().volume() + delta as f64 * 5.0).clamp(0.0, 130.0);
+                    app.handle_action(Action::SetVolume(v));
+                }
+            }
             app.flush();
             0
         }
@@ -5591,21 +5656,24 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             0
         }
         WM_LBUTTONDBLCLK => {
-            if which == 1 {
-                if app.hit_top_ctl(lx, ly) == Some(Control::TitleDrag) && app.popup.is_none() {
-                    app.toggle_fullscreen();
-                }
-            } else if which == 2 {
-                if app.hit_bottom_ctl(lx, ly).is_none() && app.popup.is_none() {
-                    app.toggle_fullscreen();
-                }
+            let hit = if which == 1 {
+                app.hit_top_ctl(lx, ly) == Some(Control::TitleDrag)
+            } else {
+                which == 2 && app.hit_bottom_ctl(lx, ly).is_none()
+            };
+            if hit && app.popup.is_none() {
+                app.menu_pos = (lx, if which == 2 { app.last_ch as f32 / scale - ui::BOTTOM_H + ly } else { ly });
+                let code = app.settings.mouse_double_click;
+                app.run_mouse_action(code);
+                app.flush();
             }
             0
         }
         WM_RBUTTONDOWN => {
             if which == 1 {
                 app.menu_pos = (8.0, 42.0);
-                app.toggle_popup(Popup::Menu);
+                let code = app.settings.mouse_right_click;
+                app.run_mouse_action(code);
                 app.needs_repaint = true;
                 app.flush();
             } else if which == 2 {
@@ -5622,7 +5690,8 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     }
                     None => {
                         app.menu_pos = (lx, app.last_ch as f32 / scale - ui::BOTTOM_H + ly);
-                        app.toggle_popup(Popup::Menu);
+                        let code = app.settings.mouse_right_click;
+                        app.run_mouse_action(code);
                         app.needs_repaint = true;
                         app.flush();
                     }
@@ -5630,6 +5699,21 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             0
+        }
+        WM_MBUTTONDOWN => {
+            app.menu_pos = (lx, if which == 2 { app.last_ch as f32 / scale - ui::BOTTOM_H + ly } else { ly });
+            let code = app.settings.mouse_middle_click;
+            app.run_mouse_action(code);
+            app.flush();
+            0
+        }
+        WM_XBUTTONDOWN => {
+            app.menu_pos = (lx, if which == 2 { app.last_ch as f32 / scale - ui::BOTTOM_H + ly } else { ly });
+            let xb = ((wp >> 16) & 0xffff) as u16;
+            let code = if xb == 2 { app.settings.mouse_x2_click } else { app.settings.mouse_x1_click };
+            app.run_mouse_action(code);
+            app.flush();
+            1
         }
         WM_MOUSEWHEEL => {
             // WM_MOUSEWHEEL lParam is screen coords; convert to this
