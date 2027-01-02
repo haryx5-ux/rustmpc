@@ -5316,6 +5316,24 @@ fn app() -> *mut App {
     APP.load(Ordering::SeqCst)
 }
 
+/// True when the screen point in `lp` is on the main window's resize
+/// border. The video child covers the whole client area and the
+/// strips are owned popups, so both must answer HTTRANSPARENT there
+/// or the main window's WM_NCHITTEST never sees the edge and the
+/// window cannot be resized at all.
+unsafe fn on_resize_edge(app: &App, lp: LPARAM) -> bool {
+    if app.fullscreen || IsZoomed(app.main_wnd) != 0 {
+        return false;
+    }
+    let mut rc = Rect::default();
+    GetWindowRect(app.main_wnd, &mut rc);
+    let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+    let edge = (7.0 * scale).round() as i32;
+    let x = lo_word(lp);
+    let y = hi_word(lp);
+    x < rc.left + edge || x >= rc.right - edge || y < rc.top + edge || y >= rc.bottom - edge
+}
+
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCALCSIZE {
         return 0; // frameless even before App exists (window creation)
@@ -5334,7 +5352,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetWindowRect(hwnd, &mut rc);
             let x = lo_word(lp) as i32;
             let y = hi_word(lp) as i32;
-            let edge = 7;
+            let scale = app.overlay.as_ref().map(|o| o.scale).unwrap_or(1.0);
+            let edge = (7.0 * scale).round() as i32;
             let left = x < rc.left + edge;
             let right = x >= rc.right - edge;
             let top = y < rc.top + edge;
@@ -5469,6 +5488,13 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
     let app = &mut *a;
     match msg {
+        WM_NCHITTEST => {
+            if on_resize_edge(app, lp) {
+                HTTRANSPARENT
+            } else {
+                HTCLIENT
+            }
+        }
         WM_LBUTTONDOWN => {
             SetFocus(app.main_wnd);
             if app.suppress_video_click_until.map(|t| Instant::now() < t).unwrap_or(false) {
@@ -5613,29 +5639,13 @@ unsafe extern "system" fn strip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             1
         }
         WM_NCHITTEST => {
-            let maximized = IsZoomed(app.main_wnd) != 0;
-            if app.fullscreen || maximized {
-                return HTCLIENT;
-            }
-            let mut rc = Rect::default();
-            GetWindowRect(hwnd, &mut rc);
-            let x = lo_word(lp);
-            let y = hi_word(lp);
-            let edge = 6;
-            let top = y < rc.top + edge;
-            let bottom = y >= rc.bottom - edge;
-            let left = x < rc.left + edge;
-            let right = x >= rc.right - edge;
-            match (left, right, top, bottom) {
-                (true, _, true, _) => HTTOPLEFT,
-                (_, true, true, _) => HTTOPRIGHT,
-                (true, _, _, true) => HTBOTTOMLEFT,
-                (_, true, _, true) => HTBOTTOMRIGHT,
-                (true, _, _, _) => HTLEFT,
-                (_, true, _, _) => HTRIGHT,
-                (_, _, true, _) => HTTOP,
-                (_, _, _, true) => HTBOTTOM,
-                _ => HTCLIENT,
+            // Resize border belongs to the main window: pass the hit
+            // through (strip -> video -> main) instead of returning
+            // resize codes for the strip popup itself.
+            if on_resize_edge(app, lp) {
+                HTTRANSPARENT
+            } else {
+                HTCLIENT
             }
         }
         WM_MOUSEMOVE => {
@@ -5759,6 +5769,13 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     let ly = hi_word(lp) as f32 / scale;
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_NCHITTEST => {
+            if on_resize_edge(app, lp) {
+                HTTRANSPARENT
+            } else {
+                HTCLIENT
+            }
+        }
         WM_SETCURSOR => {
             SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
             1

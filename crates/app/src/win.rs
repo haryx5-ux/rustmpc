@@ -459,6 +459,7 @@ pub const HTBOTTOM: isize = 15;
 pub const HTBOTTOMLEFT: isize = 16;
 pub const HTBOTTOMRIGHT: isize = 17;
 pub const HTCLIENT: isize = 1;
+pub const HTTRANSPARENT: isize = -1;
 pub const ULW_ALPHA: u32 = 0x0000_0002;
 pub const AC_SRC_OVER: u8 = 0x00;
 pub const AC_SRC_ALPHA: u8 = 0x01;
