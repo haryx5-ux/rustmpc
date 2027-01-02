@@ -131,6 +131,12 @@ pub const WM_DROPFILES: u32 = 0x0233;
 pub const WM_COPYDATA: u32 = 0x004A;
 pub const WM_APPCOMMAND: u32 = 0x0319;
 pub const WM_DPICHANGED: u32 = 0x02E0;
+// SMTC events posted from WinRT callbacks to the main window (WM_APP range).
+pub const WM_SMTC_BUTTON: u32 = 0x8001;
+pub const WM_SMTC_SEEK: u32 = 0x8002;
+pub const WM_SMTC_RATE: u32 = 0x8003;
+pub const WM_SMTC_SHUFFLE: u32 = 0x8004;
+pub const WM_SMTC_REPEAT: u32 = 0x8005;
 
 pub const VK_BACK: usize = 0x08;
 pub const VK_TAB: usize = 0x09;

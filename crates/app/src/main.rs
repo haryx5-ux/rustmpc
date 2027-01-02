@@ -9,6 +9,7 @@ mod playlist;
 mod playlists;
 mod preview;
 mod settings;
+mod smtc;
 mod subs;
 mod ui;
 mod win;
@@ -227,6 +228,8 @@ pub struct App {
     lyrics_rx: Option<std::sync::mpsc::Receiver<(PathBuf, Result<lyrics::Lyrics, String>)>>,
     lyrics_at: Option<Instant>,
     lyrics_done: std::collections::HashSet<PathBuf>,
+    /// Windows System Media Transport Controls (media flyout / keys).
+    smtc: smtc::Smtc,
 }
 
 enum SubEvent {
@@ -244,6 +247,61 @@ impl App {
 
     fn is_music(&self) -> bool {
         !self.idle && self.current_path.as_deref().map(library::is_audio).unwrap_or(false)
+    }
+
+    fn set_repeat_mode(&mut self, mode: u8) {
+        self.repeat_mode = mode;
+        self.player().set_loop_file(mode == 2);
+        self.needs_repaint = true;
+    }
+
+    /// Push playback state to SMTC; the module throttles timeline updates
+    /// and only sends metadata/buttons/status when they actually change.
+    fn smtc_sync(&mut self) {
+        let active = !self.idle && self.current_path.is_some();
+        let mut title = self.info.title.trim().to_string();
+        let mut artist = self.info.artist.trim().to_string();
+        if title.is_empty() {
+            title = self
+                .current_path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "RustMPC".into());
+            if artist.is_empty() {
+                if let Some((a, t)) = title.split_once(" - ") {
+                    artist = a.trim().into();
+                    title = t.trim().into();
+                }
+            }
+        }
+        let duration = if self.info.duration > 0.0 {
+            self.info.duration
+        } else {
+            self.player().duration()
+        };
+        let state = smtc::SmtcState {
+            enabled: active || !self.playlist.is_empty(),
+            active,
+            playing: active && !self.player().paused(),
+            title,
+            artist,
+            album: self.info.album.trim().to_string(),
+            music: self.is_music(),
+            position: if active { self.player().position() } else { 0.0 },
+            duration,
+            rate: self.player().speed(),
+            can_next: (self.repeat_mode == 3 && self.playlist.len() > 1)
+                || self.index + 1 < self.playlist.len(),
+            can_prev: self.index > 0,
+            shuffle: self.repeat_mode == 3,
+            repeat: match self.repeat_mode {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            },
+        };
+        self.smtc.sync(&state);
     }
 
     fn toast(&mut self, text: String) {
@@ -5072,6 +5130,7 @@ impl App {
 
     fn tick(&mut self) {
         self.tick_count += 1;
+        self.smtc_sync();
         self.preview_poll();
         self.lib_poll();
         self.poll_subs();
@@ -5432,6 +5491,78 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if !files.is_empty() {
                 app.open_paths(files.into_iter().map(PathBuf::from).collect());
             }
+            1
+        }
+        WM_SMTC_BUTTON => {
+            match wp {
+                smtc::BTN_PLAY => {
+                    if app.idle {
+                        if !app.playlist.is_empty() {
+                            app.play_current();
+                        }
+                    } else if app.player().eof_reached() {
+                        app.eof_handled = false;
+                        app.player().seek_abs(0.0);
+                        app.player().set_pause(false);
+                    } else {
+                        app.player().set_pause(false);
+                    }
+                }
+                smtc::BTN_PAUSE => {
+                    if !app.idle {
+                        app.player().set_pause(true);
+                    }
+                }
+                smtc::BTN_STOP => app.handle_action(Action::Stop),
+                smtc::BTN_NEXT => app.next(),
+                smtc::BTN_PREVIOUS => app.prev(),
+                smtc::BTN_FAST_FORWARD => {
+                    if !app.idle {
+                        app.player().seek_rel(10.0);
+                    }
+                }
+                smtc::BTN_REWIND => {
+                    if !app.idle {
+                        app.player().seek_rel(-10.0);
+                    }
+                }
+                _ => {}
+            }
+            app.needs_repaint = true;
+            app.flush();
+            1
+        }
+        WM_SMTC_SEEK => {
+            if !app.idle {
+                app.player().seek_abs(lp.max(0) as f64 / 1000.0);
+            }
+            app.needs_repaint = true;
+            app.flush();
+            1
+        }
+        WM_SMTC_RATE => {
+            let rate = (wp as f64 / 1000.0).clamp(0.25, 4.0);
+            app.handle_action(Action::SetSpeed(rate));
+            app.needs_repaint = true;
+            app.flush();
+            1
+        }
+        WM_SMTC_SHUFFLE => {
+            if wp != 0 {
+                app.set_repeat_mode(3);
+            } else if app.repeat_mode == 3 {
+                app.set_repeat_mode(0);
+            }
+            app.flush();
+            1
+        }
+        WM_SMTC_REPEAT => {
+            app.set_repeat_mode(match wp {
+                1 => 1,
+                2 => 2,
+                _ => 0,
+            });
+            app.flush();
             1
         }
         WM_APPCOMMAND => {
@@ -6367,10 +6498,12 @@ fn main() {
         lyrics_rx: None,
         lyrics_at: None,
         lyrics_done: std::collections::HashSet::new(),
+        smtc: smtc::Smtc::default(),
         });
         let app_ptr = Box::into_raw(app);
         APP.store(app_ptr, Ordering::SeqCst);
         let app = &mut *app_ptr;
+        app.smtc.init(main_wnd);
 
         // Apply persisted playback settings.
         app.player().set_volume(app.settings.volume);
@@ -6442,6 +6575,7 @@ fn main() {
         APP.store(std::ptr::null_mut(), Ordering::SeqCst);
         let mut app = Box::from_raw(app_ptr);
         // Drop overlay (D2D resources) and player before destroying windows.
+        app.smtc.shutdown();
         app.overlay = None;
         app.player = None;
         DestroyWindow(popup2_wnd);

@@ -1,6 +1,6 @@
 [package]
 name = "rustmpc"
-version = "0.5.3-g"
+version = "0.5.3-h"
 edition = "2021"
 description = "RustMPC — sleek Windows media player, MPC-class efficiency"
 
@@ -19,4 +19,7 @@ windows = { version = "0.57", features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Foundation_Numerics",
+    "Foundation",
+    "Media",
+    "Win32_System_WinRT",
 ] }
