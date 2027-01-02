@@ -459,7 +459,12 @@ pub fn unzip_subtitle(zip: &[u8]) -> Result<(String, Vec<u8>), String> {
         let extra_len = read_u16(zip, at + 30);
         let comment_len = read_u16(zip, at + 32);
         let local_off = read_u32(zip, at + 42);
-        let name = String::from_utf8_lossy(&zip[at + 46..at + 46 + name_len]).into_owned();
+        // A corrupt central directory can claim a name longer than the
+        // remaining archive: treat it as the end of the directory.
+        let Some(raw_name) = zip.get(at + 46..at + 46 + name_len) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(raw_name).into_owned();
         at += 46 + name_len + extra_len + comment_len;
         let lower = name.to_ascii_lowercase();
         let score = if lower.ends_with(".srt") {
@@ -664,5 +669,29 @@ mod tests {
         assert_eq!(percent_decode("%4"), "%4");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert_eq!(percent_decode("%%41"), "%A");
+    }
+
+    #[test]
+    fn unzip_corrupt_metadata_is_error_not_panic() {
+        // EOCD pointing at a central-directory entry whose name length
+        // (0xFFFF) runs past the end of the archive.
+        let mut zip: Vec<u8> = Vec::new();
+        zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        zip.extend_from_slice(&[0u8; 24]); // rest of the 46-byte CD header before name_len
+        zip.extend_from_slice(&0xFFFFu16.to_le_bytes()); // name_len at +28
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment_len
+        zip.extend_from_slice(&[0u8; 12]); // disk/attrs/local offset to 46 bytes
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&[0u8; 10]);
+        zip.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        zip.extend_from_slice(&1u16.to_le_bytes()); // entries total
+        zip.extend_from_slice(&0u32.to_le_bytes()); // cd size
+        zip.extend_from_slice(&0u32.to_le_bytes()); // cd offset
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        assert!(unzip_subtitle(&zip).is_err());
+        // Truncated / non-zip input is a clean error too.
+        assert!(unzip_subtitle(b"").is_err());
+        assert!(unzip_subtitle(b"PK\x03\x04").is_err());
     }
 }
