@@ -5,7 +5,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
 ![Size](https://img.shields.io/badge/app%20exe-2.3%20MB-brightgreen)
-![Version](https://img.shields.io/badge/version-0.5.3%20beta-yellow)
+![Version](https://img.shields.io/badge/version-0.5.4%20beta-yellow)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **A sleek, tiny Windows media player in Rust** — MPC-class CPU and memory use,
@@ -13,7 +13,7 @@ a modern glass UI, hardware decoding, and zero configuration bloat. The app
 itself is one **2.3 MB** exe; the bundled `libmpv-2.dll` does the heavy media
 work.
 
-> Beta (v0.5.3). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+> Beta (v0.5.4). Windows 10/11 x64 only. Expect rough edges; issues welcome.
 
 Windows **SMTC** (media flyout, media keys, taskbar/launcher status) works out of
 the box. Optional **Discord Rich Presence** shows the playing title on your
