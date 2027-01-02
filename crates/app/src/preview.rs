@@ -37,10 +37,13 @@ pub fn log(msg: &str) {
     }
 }
 
-pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<PreviewFrame>) {
+pub fn spawn(
+    libmpv_path: String,
+    wid: isize,
+) -> (Sender<PreviewReq>, Receiver<PreviewFrame>, std::thread::JoinHandle<()>) {
     let (tx, rx) = channel::<PreviewReq>();
     let (out_tx, out_rx) = channel::<PreviewFrame>();
-    std::thread::spawn(move || {
+    let join = std::thread::spawn(move || {
         let mut player: Option<Player> = None;
         let mut loaded: Option<String> = None;
         loop {
@@ -108,5 +111,19 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
             }
         }
     });
-    (tx, out_rx)
+    (tx, out_rx, join)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_exits_when_caller_drops_sender() {
+        // Dropping the sender wakes recv_timeout with Disconnected, so the
+        // worker thread (and its mpv, if it made one) can be joined.
+        let (tx, _rx, join) = spawn(String::new(), 0);
+        drop(tx);
+        join.join().expect("preview worker exits on disconnect");
+    }
 }

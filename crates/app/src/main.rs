@@ -131,6 +131,9 @@ pub struct App {
     preview_req_at: Instant,
     preview_req_secs: f64,
     preview_wnd: HWND,
+    /// Handle of the preview worker thread, joined before its hidden
+    /// host window is destroyed on exit.
+    preview_join: Option<std::thread::JoinHandle<()>>,
     hover_since: Instant,
     tip_shown: bool,
     hover_cursor: u8,
@@ -5132,10 +5135,16 @@ impl App {
                 return false;
             }
         }
+        // A previous worker may have exited on its 30 s idle timeout;
+        // join it so its thread handle is not leaked.
+        if let Some(join) = self.preview_join.take() {
+            let _ = join.join();
+        }
         let libmpv = settings::find_libmpv(&self.settings);
-        let (tx, rx) = preview::spawn(libmpv, self.preview_wnd as isize);
+        let (tx, rx, join) = preview::spawn(libmpv, self.preview_wnd as isize);
         self.preview_tx = Some(tx);
         self.preview_rx = Some(rx);
+        self.preview_join = Some(join);
         true
     }
 
@@ -6496,6 +6505,7 @@ fn main() {
             preview_req_at: Instant::now(),
             preview_req_secs: -1.0,
             preview_wnd: std::ptr::null_mut(),
+            preview_join: None,
             hover_since: Instant::now(),
             tip_shown: false,
             hover_cursor: 0,
@@ -6664,6 +6674,13 @@ fn main() {
         APP.store(std::ptr::null_mut(), Ordering::SeqCst);
         let mut app = Box::from_raw(app_ptr);
         // Drop overlay (D2D resources) and player before destroying windows.
+        // Stop and join the seek-preview worker first: its second Player
+        // renders into the hidden preview_wnd child of main_wnd.
+        app.preview_tx = None;
+        app.preview_rx = None;
+        if let Some(join) = app.preview_join.take() {
+            let _ = join.join();
+        }
         app.smtc.shutdown();
         app.overlay = None;
         app.player = None;
