@@ -2,25 +2,82 @@
 
 ![RustMPC](crates/app/assets/rustmpc.png)
 
-**A sleek Windows media player in Rust, dedicated to cloning the MPC experience** —
-MPC-class CPU and memory use, a modern glass UI, and playback that works out of
-the box. No ffmpeg to install, nothing to configure: unzip and play.
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-blue)
+![Rust](https://img.shields.io/badge/built%20with-Rust-orange)
+![Size](https://img.shields.io/badge/app%20exe-2.3%20MB-brightgreen)
+![Version](https://img.shields.io/badge/version-0.5.3%20beta-yellow)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-> Beta (v0.5.0). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+**A sleek, tiny Windows media player in Rust** — MPC-class CPU and memory use,
+a modern glass UI, hardware decoding, and zero configuration bloat. The app
+itself is one **2.3 MB** exe; the bundled `libmpv-2.dll` does the heavy media
+work.
+
+> Beta (v0.5.3). Windows 10/11 x64 only. Expect rough edges; issues welcome.
+
+## Screenshots
+
+Video playback — frameless glass controls, seek bar, info chips, hardware
+decode badge (D3D11VA):
+
+![Video playback](screenshots/video.png)
+
+Music mode — album art, tags, live synced lyrics, no separate video window:
+
+![Music mode](screenshots/music.png)
+
+## Tiny app, big engine
+
+- **RustMPC.exe is only ~2.3 MB.** No Electron, no browser engine, no bundled
+  codec pack, no installer.
+- It needs **`libmpv-2.dll`** to play media. Two easy ways:
+  1. **Use our zip release** — unzip it and keep `RustMPC.exe` and
+     `libmpv-2.dll` in the **same folder**. That's it.
+  2. **Point to your own libmpv** — keep `libmpv-2.dll` wherever you like
+     (any compatible build) and set its path in `%APPDATA%\RustMPC\settings.txt`:
+
+     ```ini
+     libmpv_path=C:\path\to\libmpv-2.dll
+     ```
+
+  If `libmpv-2.dll` sits next to the exe, RustMPC finds it automatically.
+  Without a DLL it shows a clear message instead of failing silently.
+
+## Benchmark: RustMPC vs MPC-HC64
+
+Measured on the same machine, same file, same conditions — fullscreen 1080p
+H.264 playback with hardware decoding, muted, 20 s sampling after a 6 s settle:
+
+| Metric | **RustMPC 0.5.3** | **MPC-HC64 2.8.5** (K-Lite Codec Pack) |
+|---|---:|---:|
+| Player exe size | **2.3 MB** | 14.2 MB |
+| Time to main window | **~0.35 s** | ~1.19 s |
+| CPU, fullscreen 1080p H.264 (all cores) | **~4.1 %** | ~4.7 % |
+| Memory — working set | 208 MB | 205 MB |
+| Memory — private bytes | **307 MB** | 376 MB |
+| Threads | **41–42** | 45–46 |
+| GDI / USER objects | **42 / 45** | 266 / 313 |
+| Dropped frames | **0** | n/a |
+
+Setup: AMD A12-9720P (4 threads, Radeon R7 iGPU), 1600×900 display, Windows 11,
+1920×1080 H.264 video, `d3d11va` hardware decode. MPC-HC64 was launched with
+`/new /play /mute /fullscreen`; RustMPC with `--mute --new-instance`.
+The exe is tiny; the bundled LGPL `libmpv-2.dll` (104 MB) is what makes
+playback possible. Full audit data and scripts:
+[`docs/perf-audit-2027-01-02`](docs/perf-audit-2027-01-02) and
+[`docs/PERF_AUDIT_STAGE0.md`](docs/PERF_AUDIT_STAGE0.md).
 
 ## Why
 
 Classic MPC players are still the efficiency benchmark: hardware decoding,
 zero-copy presentation, an interface that costs nothing while a film plays.
-RustMPC rebuilds that formula in Rust:
+RustMPC rebuilds that formula in Rust on top of libmpv:
 
 - **Zero-copy D3D11 hardware decoding** (DXVA2/software fallback) via libmpv's
   native video window — frames never touch system RAM or the UI.
 - **Native Direct2D/DirectWrite overlay** — frameless glass title/control bars
   that repaint on demand only. No browser engine, no GPU UI framework.
-- Measured on a 2016 AMD A12 iGPU laptop, 1080x1920 H.264 fullscreen:
-  **~4.0% total CPU**, on par with MPC-BE on the same file, controls hidden
-  or visible. Idle: 0% CPU.
+- **Small and quiet** — 2.3 MB exe, no telemetry, no accounts, no self-update.
 
 ## Features
 
@@ -98,9 +155,10 @@ the info chips. Turn it off in Settings, or set `subs_auto=no`.
 ## Download
 
 Grab `rustmpc-<version>-x64.zip` from Releases, unzip anywhere, run
-`rustmpc.exe`. The zip bundles `libmpv-2.dll` (LGPL build, see
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)) — you may replace it with
-any compatible libmpv build.
+`RustMPC.exe`. The zip bundles `libmpv-2.dll` (LGPL build, see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)) — keep it in the same
+folder as `RustMPC.exe`. You may replace it with any compatible libmpv
+build, or set `libmpv_path` in settings to use a DLL from another folder.
 
 Also available in the **rustyfiles Add-on store** (Settings > Add-ons),
 where updates and removal are managed for you.
@@ -114,8 +172,10 @@ cargo build --release
 ```
 
 The binary expects `libmpv-2.dll` beside it (or set `libmpv_path` in
-settings). Release CI downloads a pinned LGPL libmpv build, verifies its
-SHA-256, and packages the zip.
+settings). If `packaging/stage/libmpv-2.dll` is present in the repo,
+`build.rs` copies it next to the built exe automatically. Release CI
+downloads a pinned LGPL libmpv build, verifies its SHA-256, and packages
+the zip.
 
 ## Roadmap
 
@@ -127,9 +187,10 @@ RustMPC has no telemetry, no accounts, no self-update. The only network
 requests it ever makes are subtitle searches/downloads (manual, or
 auto-download on play if enabled), sent to SubDL (your own API key)
 and SubtitleCat; they contain the file name / title and year only.
-Lyrics lookups go to LRCLIB, LiriQo or KapanLagi Lirik with the track title/artist/album/duration.
+Lyrics lookups go to LRCLIB, LiriQo or KapanLagi Lirik with the track
+title/artist/album/duration.
 Everything else stays on your machine. Removing it: delete the
-folder; run `rustmpc.exe --uninstall` first to remove the "Open with"
+folder; run `RustMPC.exe --uninstall` first to remove the "Open with"
 registry entries. Settings in `%APPDATA%\RustMPC` remain unless you delete
 them.
 
