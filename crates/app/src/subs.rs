@@ -487,6 +487,33 @@ fn looks_like_subtitle(bytes: &[u8]) -> bool {
     head.contains("-->") || head.contains("[Script Info]") || head.trim_start().starts_with("WEBVTT")
 }
 
+/// One file-name component from untrusted text: keep ASCII letters,
+/// digits, '-' and '_' only, lowercased and length-capped, so separators
+/// and `..` can never form part of the path. Empty input -> `fallback`.
+fn sanitize_component(raw: &str, fallback: &str, max: usize) -> String {
+    let out: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .map(|c| c.to_ascii_lowercase())
+        .take(max)
+        .collect();
+    if out.is_empty() { fallback.to_string() } else { out }
+}
+
+/// `<stem>.<lang>.<ext>` for the saved subtitle. `lang` (provider JSON) and
+/// `ext` (zip member name) are untrusted, so both go through
+/// sanitize_component and `ext` must be a known subtitle extension.
+fn subtitle_file_name(stem: &str, lang: &str, ext: &str) -> String {
+    let lang = sanitize_component(lang, "und", 32);
+    let ext = sanitize_component(ext, "srt", 8);
+    let ext = if ["srt", "ass", "ssa", "vtt", "sub"].contains(&ext.as_str()) {
+        ext
+    } else {
+        "srt".to_string()
+    };
+    format!("{stem}.{lang}.{ext}")
+}
+
 /// Download a candidate and save it beside the video as
 /// `<stem>.<lang>.<ext>`; falls back to `<config>/subs/` when the
 /// video folder is not writable. Returns the saved path.
@@ -507,7 +534,7 @@ pub fn download_candidate(cand: &Candidate, video: &Path, config_dir: &Path) -> 
         return Err("downloaded file does not look like a subtitle".into());
     }
     let stem = video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "subtitle".into());
-    let file_name = format!("{stem}.{}.{ext}", cand.lang);
+    let file_name = subtitle_file_name(&stem, &cand.lang, &ext);
     if let Some(dir) = video.parent() {
         let target = dir.join(&file_name);
         if std::fs::write(&target, &bytes).is_ok() {
@@ -589,5 +616,28 @@ mod tests {
         let (ext, bytes) = unzip_subtitle(&zip).unwrap();
         assert_eq!(ext, "srt");
         assert_eq!(bytes, data);
+    }
+
+    #[test]
+    fn subtitle_file_name_rejects_path_parts() {
+        // Server-provided lang and zip-provided ext must stay one name
+        // inside the target folder, with no separators and no `..`.
+        for (lang, ext) in [
+            ("../../evil", "srt"),
+            ("..\\..\\evil", "srt"),
+            ("en/../../x", "srt"),
+            ("en", "srt/../../exe"),
+            ("", ""),
+        ] {
+            let name = subtitle_file_name("movie", lang, ext);
+            assert!(!name.contains('/'), "{name}");
+            assert!(!name.contains('\\'), "{name}");
+            assert!(!name.contains(".."), "{name}");
+            assert!(name.starts_with("movie."), "{name}");
+            assert!(Path::new(&name).components().count() == 1, "{name}");
+        }
+        assert_eq!(subtitle_file_name("movie", "EN", "SRT"), "movie.en.srt");
+        assert_eq!(subtitle_file_name("movie", "../../evil", "zip"), "movie.evil.srt");
+        assert_eq!(subtitle_file_name("movie", "", ""), "movie.und.srt");
     }
 }
