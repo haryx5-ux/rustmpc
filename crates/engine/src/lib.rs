@@ -194,6 +194,8 @@ pub struct MediaInfo {
     pub audio_channels: i64,
     pub tracks: Vec<Track>,
     pub chapters: Vec<Chapter>,
+    /// Selected secondary subtitle track id, if any (mpv secondary-sid).
+    pub secondary_sid: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -383,6 +385,15 @@ impl Player {
             None => self.set_prop("sid", "no"),
         }
     }
+    pub fn select_video(&self, id: i64) {
+        self.set_prop("vid", &id.to_string());
+    }
+    pub fn select_secondary_sub(&self, id: Option<i64>) {
+        match id {
+            Some(id) => self.set_prop("secondary-sid", &id.to_string()),
+            None => self.set_prop("secondary-sid", "no"),
+        }
+    }
     pub fn sub_delay(&self) -> f64 {
         self.prop_f64("sub-delay")
     }
@@ -397,6 +408,30 @@ impl Player {
     }
     pub fn set_aspect_override(&self, v: &str) {
         self.set_prop("video-aspect-override", v);
+    }
+    /// MPC Video Frame modes: 0 Touch Window From Inside (fit),
+    /// 1 Stretch To Window, 2 Zoom 1, 3 Zoom 2, 4 Touch Window From
+    /// Outside (fill/crop). Zoom 1/2 are the intermediate panscan steps
+    /// between fit and fill.
+    pub fn set_frame_mode(&self, mode: u8) {
+        let (keep, pan) = match mode {
+            1 => ("no", "0"),
+            2 => ("yes", "0.34"),
+            3 => ("yes", "0.67"),
+            4 => ("yes", "1"),
+            _ => ("yes", "0"),
+        };
+        self.set_prop("keepaspect", keep);
+        self.set_prop("panscan", pan);
+    }
+    /// Correct Monitor/Desktop AR Diff: tell mpv the real monitor aspect
+    /// ratio so it compensates; off restores mpv auto detection.
+    pub fn set_monitor_aspect(&self, on: bool, ratio: f64) {
+        if on && ratio > 0.0 {
+            self.set_prop("monitoraspect", &format!("{ratio:.6}"));
+        } else {
+            self.set_prop("monitoraspect", "-1");
+        }
     }
     pub fn cycle_rotate(&self) {
         self.rotate_by(90);
@@ -497,6 +532,7 @@ impl Player {
             video_bitrate: self.prop_i64("video-bitrate"),
             audio_bitrate: self.prop_i64("audio-bitrate"),
             audio_channels: self.prop_i64("audio-params/channel-count"),
+            secondary_sid: self.prop("secondary-sid").parse().ok(),
             ..Default::default()
         };
         let n = self.prop_i64("track-list/count");

@@ -31,6 +31,11 @@ pub enum Action {
     SetSpeed(f64),
     SelectAudio(i64),
     SelectSub(Option<i64>),
+    SelectVideo(i64),
+    SelectSecondarySub(Option<i64>),
+    FrameSize(f64),
+    FrameMode(u8),
+    ToggleArDiff,
     SetHwMode(HwMode),
     Aspect(String),
     Rotate,
@@ -90,6 +95,9 @@ pub enum Panel {
     Audio,
     Subtitles,
     Chapters,
+    Video,
+    SecondarySubtitles,
+    Properties,
     Settings,
 }
 
@@ -286,6 +294,9 @@ pub struct Snapshot<'a> {
     pub mirrored: bool,
     pub on_top: bool,
     pub mini: bool,
+    /// Video Frame mode: 0 touch-inside, 1 stretch, 2 zoom1, 3 zoom2, 4 touch-outside.
+    pub frame_mode: u8,
+    pub ar_diff: bool,
     pub audio_delay: f64,
     pub sub_delay: f64,
     pub sub_status: &'a str,
@@ -1621,7 +1632,7 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         Popup::Menu => PopupModel { width: 272.0, rows: vec![
             item("File", "\u{203a}", false, Action::OpenSub(0)),
             item("Play/Pause", "Space", !snap.paused && !snap.idle, Action::PlayPause),
-            item("Stop", ".", false, Action::Stop),
+            item("Stop", "Period", false, Action::Stop),
             item("Repeat", "\u{203a}", snap.repeat_mode != 0, Action::OpenSub(1)),
             item("Playback Rate", "\u{203a}", false, Action::OpenPanel(Panel::Speed)),
             RowKind::Sep,
@@ -1639,15 +1650,15 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             RowKind::Sep,
             item("Audio Track", "\u{203a}", false, Action::OpenPanel(Panel::Audio)),
             item("Subtitle Track", "\u{203a}", false, Action::OpenPanel(Panel::Subtitles)),
-            RowKind::Soon("Secondary Subtitle Track".into()),
-            RowKind::Soon("Video Track".into()),
+            item("Secondary Subtitle Track", "\u{203a}", info.secondary_sid.is_some(), Action::OpenPanel(Panel::SecondarySubtitles)),
+            item("Video Track", "\u{203a}", false, Action::OpenPanel(Panel::Video)),
             RowKind::Sep,
             item("Volume", "\u{203a}", false, Action::OpenSub(7)),
             RowKind::Soon("After Playback".into()),
             RowKind::Sep,
             item("View", "\u{203a}", false, Action::OpenSub(2)),
             RowKind::Soon("Renderer Settings".into()),
-            RowKind::Soon("Properties".into()),
+            item("Properties", "Shift+F10", false, Action::OpenPanel(Panel::Properties)),
             item("Options...", "O", false, Action::OpenPanel(Panel::Settings)),
             RowKind::Sep,
             item("Exit", "Alt+X", false, Action::Close),
@@ -1671,33 +1682,46 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
         ] },
         Popup::SubMenu(3) => PopupModel { width: 258.0, rows: vec![
             RowKind::Title("Zoom".into()),
-            RowKind::Soon("50%".into()), RowKind::Soon("100%".into()), RowKind::Soon("200%".into()),
-            RowKind::Sep,
-            item("Mini player", "Ctrl+M", snap.mini, Action::ToggleMini),
-            item("Always on top", "", snap.on_top, Action::ToggleOnTop),
+            item("50%", "", false, Action::FrameSize(0.5)),
+            item("100%", "", false, Action::FrameSize(1.0)),
+            item("200%", "", false, Action::FrameSize(2.0)),
             RowKind::Sep,
             item("Back", "", false, Action::BackToMenu),
         ] },
-        Popup::SubMenu(4) => PopupModel { width: 258.0, rows: vec![
+        // Video Frame, in the exact order of the MPC menu (screenshot
+        // 2027-01-02 165705): size, frame mode, aspect, AR correction.
+        Popup::SubMenu(4) => PopupModel { width: 300.0, rows: vec![
             RowKind::Title("Video Frame".into()),
-            RowKind::Label("Aspect ratio".into()),
+            item("Half Size", "", false, Action::FrameSize(0.5)),
+            item("Normal Size", "", false, Action::FrameSize(1.0)),
+            item("Double Size", "", false, Action::FrameSize(2.0)),
+            item("Stretch To Window", "", snap.frame_mode == 1, Action::FrameMode(1)),
+            item("Touch Window From Inside", "", snap.frame_mode == 0, Action::FrameMode(0)),
+            item("Zoom 1", "", snap.frame_mode == 2, Action::FrameMode(2)),
+            item("Zoom 2", "", snap.frame_mode == 3, Action::FrameMode(3)),
+            item("Touch Window From Outside", "", snap.frame_mode == 4, Action::FrameMode(4)),
+            RowKind::Sep,
+            item("Aspect Ratio", "\u{203a}", false, Action::OpenSub(9)),
+            item("Correct Monitor/Desktop AR Diff", "", snap.ar_diff, Action::ToggleArDiff),
+            RowKind::Sep,
+            item("Back", "", false, Action::BackToMenu),
+        ] },
+        Popup::SubMenu(9) => PopupModel { width: 258.0, rows: vec![
+            RowKind::Title("Aspect Ratio".into()),
             item("Auto", "", false, Action::Aspect("-1".into())),
             item("16:9", "", false, Action::Aspect("16:9".into())),
             item("4:3", "", false, Action::Aspect("4:3".into())),
             item("21:9", "", false, Action::Aspect("21:9".into())),
             item("1:1", "", false, Action::Aspect("1:1".into())),
             RowKind::Sep,
-            item("Mirror", "", snap.mirrored, Action::ToggleMirror),
-            item("Rotate 90\u{b0}", "R", snap.rotation != 0, Action::Rotate),
-            RowKind::Sep,
-            item("Back", "", false, Action::BackToMenu),
+            item("Back", "", false, Action::OpenSub(4)),
         ] },
         Popup::SubMenu(5) => PopupModel { width: 268.0, rows: vec![
             RowKind::Title("Navigate".into()),
             item("Previous", "PageUp", false, Action::Prev),
             item("Next", "PageDown", false, Action::Next),
             RowKind::Sep,
-            item("Frame step forward", ".", false, Action::FrameStep),
+            item("Frame step forward", "Shift+.", false, Action::FrameStep),
             item("Frame step back", ",", false, Action::FrameBack),
             item("Go to start", "Home", false, Action::SeekAbs(0.0)),
             RowKind::Sep,
@@ -1792,6 +1816,52 @@ pub fn popup_model(popup: Popup, snap: &Snapshot) -> PopupModel {
             rows.push(item("\u{2212} 0.1 s", "", false, Action::SubDelay(-0.1)));
             rows.push(item("+ 0.1 s", "", false, Action::SubDelay(0.1)));
             PopupModel { width: 312.0, rows }
+        }
+        Popup::Panel(Panel::Video) => {
+            let mut rows = vec![RowKind::Title("Video tracks".into())];
+            let tracks: Vec<_> = info.tracks.iter().filter(|t| t.kind == "video").collect();
+            if tracks.is_empty() {
+                rows.push(RowKind::Info("No video tracks".into()));
+            }
+            for t in tracks {
+                rows.push(item(&track_label(t), "", t.selected, Action::SelectVideo(t.id)));
+            }
+            PopupModel { width: 312.0, rows }
+        }
+        Popup::Panel(Panel::SecondarySubtitles) => {
+            let mut rows = vec![RowKind::Title("Secondary subtitle".into())];
+            let tracks: Vec<_> = info.tracks.iter().filter(|t| t.kind == "sub").collect();
+            rows.push(item("Off", "", info.secondary_sid.is_none(), Action::SelectSecondarySub(None)));
+            if tracks.is_empty() {
+                rows.push(RowKind::Info("No subtitle tracks".into()));
+            }
+            for t in tracks {
+                rows.push(item(&track_label(t), "", info.secondary_sid == Some(t.id), Action::SelectSecondarySub(Some(t.id))));
+            }
+            PopupModel { width: 312.0, rows }
+        }
+        Popup::Panel(Panel::Properties) => {
+            let dash = |s: &str| if s.is_empty() { "-".to_string() } else { s.to_string() };
+            let kbps = |b: i64| if b > 0 { format!("{} kbps", b / 1000) } else { "-".into() };
+            let rows = vec![
+                RowKind::Title("Properties".into()),
+                RowKind::Info(format!("Title: {}", dash(&info.title))),
+                RowKind::Info(format!("Duration: {}", fmt_time(info.duration))),
+                RowKind::Sep,
+                RowKind::Label("Video".into()),
+                RowKind::Info(format!("Codec: {}", dash(&info.video_codec))),
+                RowKind::Info(format!("Resolution: {}x{}  {:.3} fps", info.width, info.height, info.fps)),
+                RowKind::Info(format!("Bitrate: {}", kbps(info.video_bitrate))),
+                RowKind::Info(format!("Decoder: {}", dash(&info.hwdec_current))),
+                RowKind::Sep,
+                RowKind::Label("Audio".into()),
+                RowKind::Info(format!("Codec: {}", dash(&info.audio_codec))),
+                RowKind::Info(format!("Channels: {}", if info.audio_channels > 0 { info.audio_channels.to_string() } else { "-".into() })),
+                RowKind::Info(format!("Bitrate: {}", kbps(info.audio_bitrate))),
+                RowKind::Sep,
+                RowKind::Info(format!("Tracks: {}   Chapters: {}", info.tracks.len(), info.chapters.len())),
+            ];
+            PopupModel { width: 340.0, rows }
         }
         Popup::Panel(Panel::Chapters) => {
             let mut rows = vec![RowKind::Title("Chapters".into())];

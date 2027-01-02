@@ -139,6 +139,8 @@ pub struct App {
     saved_rect: Rect,
     osd: Option<Osd>,
     mirrored: bool,
+    frame_mode: u8,
+    ar_diff: bool,
     on_top: bool,
     mini: bool,
     pre_mini_rect: Rect,
@@ -716,6 +718,50 @@ impl App {
         self.flush();
     }
 
+    /// MPC Video Frame Half/Normal/Double Size: resize the window so the
+    /// client area is `factor` x the video's native size (rotation swaps
+    /// the axes). Clamped to the minimum track size and the monitor.
+    fn resize_to_video(&mut self, factor: f64) {
+        if self.idle || self.info.width <= 0 || self.info.height <= 0 {
+            self.toast("No video".into());
+            return;
+        }
+        if self.fullscreen {
+            self.toggle_fullscreen();
+        }
+        if self.mini {
+            self.toggle_mini();
+        }
+        let rot = self.player().rotate_deg();
+        let (vw, vh) = if rot == 90 || rot == 270 {
+            (self.info.height as f64, self.info.width as f64)
+        } else {
+            (self.info.width as f64, self.info.height as f64)
+        };
+        unsafe {
+            if IsZoomed(self.main_wnd) != 0 {
+                ShowWindow(self.main_wnd, SW_RESTORE);
+            }
+            let mut win = Rect::default();
+            let mut client = Rect::default();
+            GetWindowRect(self.main_wnd, &mut win);
+            GetClientRect(self.main_wnd, &mut client);
+            let frame_w = (win.w() - client.w()).max(0);
+            let frame_h = (win.h() - client.h()).max(0);
+            let mon = monitor_rect(self.main_wnd);
+            let tw = ((vw * factor).round() as i32 + frame_w).clamp(640, mon.w().max(640));
+            let th = ((vh * factor).round() as i32 + frame_h).clamp(400, mon.h().max(400));
+            let x = win.left.clamp(mon.left, (mon.right - tw).max(mon.left));
+            let y = win.top.clamp(mon.top, (mon.bottom - th).max(mon.top));
+            SetWindowPos(self.main_wnd, std::ptr::null_mut(), x, y, tw, th, SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+        self.toast(format!("{}%", (factor * 100.0).round() as i64));
+        self.layout();
+        self.show_controls();
+        self.needs_repaint = true;
+        self.flush();
+    }
+
     /// Mini player: compact 640x360 (logical) always-on-top window.
     /// Entering saves the current rect and on-top state; leaving restores
     /// both. The bottom bar is unchanged - 640 wide is where its row
@@ -1208,6 +1254,42 @@ impl App {
                 self.toast(format!("Decoding: {}", mode.label()));
             }
             Action::Aspect(v) => self.player().set_aspect_override(&v),
+            Action::SelectVideo(id) => {
+                self.player().select_video(id);
+                self.info = self.player().media_info();
+                self.toast(format!("Video track #{id}"));
+            }
+            Action::SelectSecondarySub(id) => {
+                self.player().select_secondary_sub(id);
+                self.info = self.player().media_info();
+                self.toast(match id {
+                    Some(id) => format!("Secondary subtitle #{id}"),
+                    None => "Secondary subtitle off".into(),
+                });
+            }
+            Action::FrameMode(mode) => {
+                self.frame_mode = mode;
+                self.player().set_frame_mode(mode);
+                self.toast(match mode {
+                    1 => "Stretch To Window".into(),
+                    2 => "Zoom 1".into(),
+                    3 => "Zoom 2".into(),
+                    4 => "Touch Window From Outside".into(),
+                    _ => "Touch Window From Inside".into(),
+                });
+            }
+            Action::ToggleArDiff => {
+                self.ar_diff = !self.ar_diff;
+                let mon = monitor_rect(self.main_wnd);
+                let ratio = if mon.h() > 0 { mon.w() as f64 / mon.h() as f64 } else { 0.0 };
+                self.player().set_monitor_aspect(self.ar_diff, ratio);
+                self.toast(if self.ar_diff {
+                    "Correct Monitor/Desktop AR Diff on".into()
+                } else {
+                    "Correct Monitor/Desktop AR Diff off".into()
+                });
+            }
+            Action::FrameSize(factor) => self.resize_to_video(factor),
             Action::Rotate => {
                 self.player().rotate_by(90);
                 self.toast(format!("Rotate {}°", self.player().rotate_deg()));
@@ -2632,6 +2714,18 @@ impl App {
                 self.handle_action(Action::OpenFile);
                 true
             }
+            0x4F => {
+                self.handle_action(Action::OpenPanel(Panel::Settings));
+                true
+            }
+            0x7A => {
+                self.toggle_fullscreen();
+                true
+            }
+            0x79 if shift => {
+                self.handle_action(Action::OpenPanel(Panel::Properties));
+                true
+            }
             0x51 => {
                 unsafe { PostQuitMessage(0) };
                 true
@@ -2672,7 +2766,11 @@ impl App {
                 true
             }
             0xBE => {
-                self.handle_action(Action::FrameStep);
+                if shift {
+                    self.handle_action(Action::FrameStep);
+                } else {
+                    self.handle_action(Action::Stop);
+                }
                 true
             }
             0xBC => {
@@ -3595,6 +3693,8 @@ impl App {
                 fullscreen: self.fullscreen,
                 rotation: self.player().rotate_deg(),
                 mirrored: self.mirrored,
+                frame_mode: self.frame_mode,
+                ar_diff: self.ar_diff,
                 on_top: self.on_top,
                 mini: self.mini,
                 audio_delay,
@@ -5896,6 +5996,8 @@ fn main() {
             osd: None,
 
             mirrored: false,
+            frame_mode: 0,
+            ar_diff: false,
             on_top: false,
             mini: false,
             pre_mini_rect: Rect::default(),
