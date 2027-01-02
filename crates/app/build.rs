@@ -31,16 +31,49 @@ fn pkg_version() -> (String, String) {
     )
 }
 
+/// Copy the bundled libmpv-2.dll next to the built exe so the release
+/// folder is self-contained. Skips when the destination is already there
+/// with the same size.
+fn stage_libmpv(src: &std::path::Path, out_dir: &std::path::Path) {
+    let Ok(src_meta) = std::fs::metadata(src) else { return };
+    let Some(profile_dir) = out_dir.ancestors().find(|p| {
+        matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("release") | Some("debug")
+        )
+    }) else {
+        return;
+    };
+    let dst = profile_dir.join("libmpv-2.dll");
+    if let Ok(dst_meta) = std::fs::metadata(&dst) {
+        if dst_meta.len() == src_meta.len() {
+            return;
+        }
+    }
+    if std::fs::copy(src, &dst).is_err() {
+        println!("cargo:warning=cannot copy libmpv-2.dll next to exe");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/rustmpc.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let dll_src = manifest
+        .join("..")
+        .join("..")
+        .join("packaging")
+        .join("stage")
+        .join("libmpv-2.dll");
+    println!("cargo:rerun-if-changed={}", dll_src.display());
+    stage_libmpv(&dll_src, &out_dir);
     let Some(rc) = find_rc() else {
         println!("cargo:warning=rc.exe not found; exe icon not embedded");
         return;
     };
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     let src = manifest.join("assets").join("app.rc");
     let template = match std::fs::read_to_string(&src) {
         Ok(t) => t,
@@ -59,7 +92,6 @@ fn main() {
         .replace("@VERSION_NUM@", &num)
         .replace("@VERSION_STR@", &ver)
         .replace("\"rustmpc.ico\"", &format!("\"{icon}\""));
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("app.rc");
     if std::fs::write(&rc_path, rc_text).is_err() {
         println!("cargo:warning=cannot write generated app.rc; exe icon not embedded");
