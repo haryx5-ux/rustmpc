@@ -254,8 +254,9 @@ impl Settings {
     }
 }
 
-/// Find libmpv-2.dll: settings override, then next to the exe, then the
-/// known bundle location on this PC (Stage 5 will pin our own build).
+/// Find libmpv-2.dll: settings override, then next to the exe.
+/// Returns an empty string when neither exists; startup then shows a
+/// clear error instead of loading a DLL from some other folder.
 pub fn find_libmpv(settings: &Settings) -> String {
     if !settings.libmpv_path.is_empty() && std::path::Path::new(&settings.libmpv_path).exists() {
         return settings.libmpv_path.clone();
@@ -268,5 +269,5 @@ pub fn find_libmpv(settings: &Settings) -> String {
             }
         }
     }
-    r"L:\New folder\Compressed\RustMediaPlayer-windows\libmpv-2.dll".into()
+    String::new()
 }
