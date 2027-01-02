@@ -237,6 +237,16 @@ enum SubEvent {
     DownloadDone(Result<PathBuf, String>),
 }
 
+/// A subtitle result belongs to the file it was requested for; apply it
+/// only while that file is still the one on screen.
+fn sub_result_matches(
+    sub_for: Option<&std::path::Path>,
+    current: Option<&std::path::Path>,
+    idle: bool,
+) -> bool {
+    !idle && sub_for.is_some() && sub_for == current
+}
+
 impl App {
     fn player(&self) -> &Player {
         self.player.as_ref().expect("player")
@@ -587,6 +597,12 @@ impl App {
         match rx.try_recv() {
             Ok(SubEvent::SearchDone(outcome)) => {
                 self.sub_rx = None;
+                if !sub_result_matches(self.sub_for.as_deref(), self.current_path.as_deref(), self.idle) {
+                    // The file changed while the search ran: drop the result.
+                    self.sub_auto_pick = false;
+                    self.needs_repaint = true;
+                    return;
+                }
                 self.sub_candidates = outcome.candidates;
                 self.sub_rows = self.sub_candidates.iter().map(|c| {
                     let mut text = c.release.clone();
@@ -619,6 +635,15 @@ impl App {
             }
             Ok(SubEvent::DownloadDone(Ok(saved))) => {
                 self.sub_rx = None;
+                if !sub_result_matches(self.sub_for.as_deref(), self.current_path.as_deref(), self.idle) {
+                    // Saved for a file that is no longer current: keep the
+                    // file, but do not add it to the file now playing.
+                    self.sub_info_refresh = None;
+                    self.sub_pending_lang = None;
+                    self.sub_active_tries = 0;
+                    self.needs_repaint = true;
+                    return;
+                }
                 self.player().cmd(&["sub-add", &saved.to_string_lossy(), "select"]);
                 self.settings.subtitles_on = true;
                 self.sub_active_tries = 0;
@@ -630,6 +655,7 @@ impl App {
             }
             Ok(SubEvent::DownloadDone(Err(e))) => {
                 self.sub_rx = None;
+                self.sub_pending_lang = None;
                 self.sub_status = format!("Download failed: {e}");
                 self.toast(format!("Subtitle download failed: {e}"));
                 self.needs_repaint = true;
@@ -932,6 +958,12 @@ impl App {
         self.recent.record(&item.path);
         self.current_path = Some(item.path.clone());
         self.idle = false;
+        // Subtitle state belongs to the previous file; a late result for
+        // it must not attach to this one.
+        self.sub_info_refresh = None;
+        self.sub_pending_lang = None;
+        self.sub_active_tries = 0;
+        self.sub_auto_pick = false;
         self.load_time = Instant::now();
         self.info = MediaInfo::default();
         self.layout = None;
@@ -6592,5 +6624,21 @@ fn main() {
         DestroyWindow(top_wnd);
         DestroyWindow(video_wnd);
         DestroyWindow(main_wnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_result_only_applies_to_its_file() {
+        let a = std::path::Path::new("a.mp4");
+        let b = std::path::Path::new("b.mp4");
+        assert!(sub_result_matches(Some(a), Some(a), false));
+        assert!(!sub_result_matches(Some(a), Some(b), false));
+        assert!(!sub_result_matches(Some(a), None, false));
+        assert!(!sub_result_matches(None, Some(a), false));
+        assert!(!sub_result_matches(Some(a), Some(a), true));
     }
 }
