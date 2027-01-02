@@ -1951,9 +1951,11 @@ const PLD_SEARCH_H: f32 = 40.0; // search field row
 const PLD_LIST_TOP: f32 = PLD_HEAD_H + PLD_SEARCH_H + 2.0;
 const PLD_ROW_H: f32 = 38.0; // "01.  Name — 00:01:45"
 const PLD_FOOT_H: f32 = 52.0; // footer: Add File / Remove / Clear / Sort / Shuffle
-/// Bottom reserve when the docked panel is open: the footer stays above the
-/// bottom controls strip (BOTTOM_H), so the list never hides behind it.
-pub const PLD_BOTTOM_RESERVE: f32 = BOTTOM_H + PLD_FOOT_H;
+/// Bottom reserve inside the docked panel: just the footer. The caller
+/// already stops the panel above the bottom controls strip, so reserving
+/// BOTTOM_H again here pushed the footer up over the header/search in
+/// short windows (mini player) and left dead space in tall ones.
+pub const PLD_BOTTOM_RESERVE: f32 = PLD_FOOT_H;
 
 fn pl_dock_rects(w: f32, _h: f32) -> Vec<(PlDockHit, f32, f32, f32, f32)> {
     let x0 = 12.0;

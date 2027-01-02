@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "rustmpc"
-version = "0.5.2"
+version = "0.5.3-a"
 dependencies = [
  "miniz_oxide",
  "rustmpc-engine",

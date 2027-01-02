@@ -3759,7 +3759,9 @@ impl App {
                 // above the bottom strip so seek/controls/chips stay clear.
                 let bottom = if self.idle { 14.0 } else { ui::BOTTOM_H + 14.0 };
                 let pw = ui::RIGHT_DOCK_W.min((w_log - 28.0).max(200.0));
-                let ph = (ch_log - 56.0 - bottom).max(240.0);
+                // Min height for usability, but never past the window bottom
+                // (mini player: the forced 240 overflowed the controls).
+                let ph = (ch_log - 56.0 - bottom).max(240.0).min((ch_log - 64.0).max(160.0));
                 let px = origin.x + ((w_log - pw - 14.0) * scale).round() as i32;
                 let py = origin.y + (56.0 * scale).round() as i32;
                 overlay.paint_popup(px, py, pw, ph, scale, |g, ww, hh| {
@@ -3781,7 +3783,9 @@ impl App {
                 // the edges, stops above the bottom strip.
                 let bottom = if self.idle { 14.0 } else { ui::BOTTOM_H + 14.0 };
                 let pw = ui::PL_DOCK_W.min((w_log - 28.0).max(200.0));
-                let ph = (ch_log - 56.0 - bottom).max(240.0);
+                // Min height for usability, but never past the window bottom
+                // (mini player: the forced 240 overflowed the controls).
+                let ph = (ch_log - 56.0 - bottom).max(240.0).min((ch_log - 64.0).max(160.0));
                 let px = origin.x + ((w_log - pw - 14.0) * scale).round() as i32;
                 let py = origin.y + (56.0 * scale).round() as i32;
                 overlay.paint_popup(px, py, pw, ph, scale, |g, ww, hh| {
