@@ -115,14 +115,25 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            // Decode on bytes, never by string slicing: `%` followed by a
+            // multi-byte UTF-8 char is not a char boundary and used to panic.
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
                 i += 3;
                 continue;
             }
@@ -639,5 +650,19 @@ mod tests {
         assert_eq!(subtitle_file_name("movie", "EN", "SRT"), "movie.en.srt");
         assert_eq!(subtitle_file_name("movie", "../../evil", "zip"), "movie.evil.srt");
         assert_eq!(subtitle_file_name("movie", "", ""), "movie.und.srt");
+    }
+
+    #[test]
+    fn percent_decode_utf8_and_bad_sequences() {
+        assert_eq!(percent_decode("Inception%202010"), "Inception 2010");
+        assert_eq!(percent_decode("a+b%20c"), "a b c");
+        assert_eq!(percent_decode("%E2%82%AC"), "\u{20ac}");
+        // `%` followed by a multi-byte char must not panic.
+        assert_eq!(percent_decode("%\u{20ac}"), "%\u{20ac}");
+        assert_eq!(percent_decode("ab%\u{20ac}cd"), "ab%\u{20ac}cd");
+        assert_eq!(percent_decode("100%25"), "100%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%%41"), "%A");
     }
 }
