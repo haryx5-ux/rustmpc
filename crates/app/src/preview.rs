@@ -1,12 +1,19 @@
 //! Seek-preview frames: a second, muted, paused libmpv instance in a
 //! hidden offscreen window decodes the exact frame at the hovered
 //! seek position. Requests are debounced by the caller; the worker
-//! keeps only the newest queued request.
+//! keeps only the newest queued request. After a spell with no
+//! requests the worker drops its libmpv instance and exits so the
+//! second decoder's memory and threads are returned; the caller
+//! respawns it on the next hover.
 
 use rustmpc_engine::{HwMode, Player};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Idle teardown delay: no preview request for this long and the
+/// worker exits, releasing the preview mpv instance.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct PreviewReq {
     pub path: String,
@@ -36,7 +43,15 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
     std::thread::spawn(move || {
         let mut player: Option<Player> = None;
         let mut loaded: Option<String> = None;
-        while let Ok(mut req) = rx.recv() {
+        loop {
+            let mut req = match rx.recv_timeout(IDLE_TIMEOUT) {
+                Ok(req) => req,
+                Err(RecvTimeoutError::Timeout) => {
+                    log("idle exit");
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             log(&format!("req secs={} path={}", req.secs, req.path));
             // Keep only the newest request.
             while let Ok(newer) = rx.try_recv() {
@@ -52,7 +67,7 @@ pub fn spawn(libmpv_path: String, wid: isize) -> (Sender<PreviewReq>, Receiver<P
                         p.set_prop("demuxer-max-back-bytes", "4MiB");
                         player = Some(p);
                     }
-                    Err(e) => { log(&format!("player err {e:?}")); return; }
+                    Err(e) => { log(&format!("player err {e:?}")); break; }
                 }
             }
             let p = player.as_mut().unwrap();

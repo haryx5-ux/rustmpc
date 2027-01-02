@@ -4677,9 +4677,30 @@ impl App {
 
     // ── 100 ms timer ──────────────────────────────────────────────────────
 
+    /// Lazily create the hidden preview host window and the preview worker.
+    /// Returns true when a request sender is ready.
+    fn preview_spawn_worker(&mut self) -> bool {
+        if self.preview_wnd.is_null() {
+            let class = wide("STATIC");
+            let title = wide("");
+            self.preview_wnd = unsafe {
+                CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, -400, -400, 320, 180, self.main_wnd, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            if self.preview_wnd.is_null() {
+                return false;
+            }
+        }
+        let libmpv = settings::find_libmpv(&self.settings);
+        let (tx, rx) = preview::spawn(libmpv, self.preview_wnd as isize);
+        self.preview_tx = Some(tx);
+        self.preview_rx = Some(rx);
+        true
+    }
+
     /// Seek preview: poll worker frames, request the hovered frame
     /// (debounced, video only). Worker + hidden window spawn lazily
-    /// on first hover so idle cost stays zero.
+    /// on first hover so idle cost stays zero; the worker tears its
+    /// libmpv down after 30 s without requests and is respawned here.
     fn preview_poll(&mut self) {
         if let Some(rx) = &self.preview_rx {
             let mut got = false;
@@ -4705,27 +4726,27 @@ impl App {
         if self.preview_req_at.elapsed().as_millis() < 120 {
             return;
         }
-        if self.preview_tx.is_none() {
-            if self.preview_wnd.is_null() {
-                let class = wide("STATIC");
-                let title = wide("");
-                self.preview_wnd = unsafe {
-                    CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, -400, -400, 320, 180, self.main_wnd, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
-                };
-                if self.preview_wnd.is_null() {
-                    return;
+        if self.preview_tx.is_none() && !self.preview_spawn_worker() {
+            return;
+        }
+        let req_path = path.to_string_lossy().into_owned();
+        let sent = match &self.preview_tx {
+            Some(tx) => tx.send(preview::PreviewReq { path: req_path.clone(), secs }).is_ok(),
+            None => false,
+        };
+        if !sent {
+            // The worker exited after its idle timeout: drop the stale
+            // channel and start a fresh worker + mpv for this hover.
+            self.preview_tx = None;
+            self.preview_rx = None;
+            if self.preview_spawn_worker() {
+                if let Some(tx) = &self.preview_tx {
+                    let _ = tx.send(preview::PreviewReq { path: req_path, secs });
                 }
             }
-            let libmpv = settings::find_libmpv(&self.settings);
-            let (tx, rx) = preview::spawn(libmpv, self.preview_wnd as isize);
-            self.preview_tx = Some(tx);
-            self.preview_rx = Some(rx);
         }
         self.preview_req_at = Instant::now();
         self.preview_req_secs = secs;
-        if let Some(tx) = &self.preview_tx {
-            let _ = tx.send(preview::PreviewReq { path: path.to_string_lossy().into_owned(), secs });
-        }
     }
 
     fn tick(&mut self) {
