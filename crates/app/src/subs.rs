@@ -426,7 +426,15 @@ pub fn search_all(path: &Path, langs: &[String], subdl_key: &str) -> SearchOutco
 
 // ── ZIP extraction (stored + raw deflate via miniz_oxide) ───────────────────
 
+/// Subtitle files are small; refuse archives whose header claims or whose
+/// stream expands to more than this (a crafted header can claim up to
+/// 4 GiB and would otherwise be used as the decompression limit).
+const MAX_SUBTITLE_BYTES: usize = 16 * 1024 * 1024;
+
 fn inflate_raw(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected > MAX_SUBTITLE_BYTES {
+        return Err(format!("zip entry too large ({expected} bytes)"));
+    }
     miniz_oxide::inflate::decompress_to_vec_with_limit(data, expected.max(1024) + 1024)
         .map_err(|e| format!("inflate failed: {e:?}"))
 }
@@ -693,5 +701,42 @@ mod tests {
         // Truncated / non-zip input is a clean error too.
         assert!(unzip_subtitle(b"").is_err());
         assert!(unzip_subtitle(b"PK\x03\x04").is_err());
+    }
+
+    #[test]
+    fn unzip_deflate_rejects_huge_claimed_size() {
+        let data = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n".to_vec();
+        let comp = miniz_oxide::deflate::compress_to_vec(&data, 6);
+        let name = b"movie.en.srt";
+        let build = |uncomp_field: u32| -> Vec<u8> {
+            let mut zip: Vec<u8> = Vec::new();
+            let mut push16 = |z: &mut Vec<u8>, v: u16| z.extend_from_slice(&v.to_le_bytes());
+            let mut push32 = |z: &mut Vec<u8>, v: u32| z.extend_from_slice(&v.to_le_bytes());
+            push32(&mut zip, 0x04034b50);
+            push16(&mut zip, 20); push16(&mut zip, 0); push16(&mut zip, 8);
+            push16(&mut zip, 0); push16(&mut zip, 0); push32(&mut zip, 0);
+            push32(&mut zip, comp.len() as u32); push32(&mut zip, uncomp_field);
+            push16(&mut zip, name.len() as u16); push16(&mut zip, 0);
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(&comp);
+            let cd_at = zip.len();
+            push32(&mut zip, 0x02014b50);
+            push16(&mut zip, 20); push16(&mut zip, 20); push16(&mut zip, 0); push16(&mut zip, 8);
+            push16(&mut zip, 0); push16(&mut zip, 0); push32(&mut zip, 0);
+            push32(&mut zip, comp.len() as u32); push32(&mut zip, uncomp_field);
+            push16(&mut zip, name.len() as u16);
+            push16(&mut zip, 0); push16(&mut zip, 0); push16(&mut zip, 0); push16(&mut zip, 0);
+            push32(&mut zip, 0); push32(&mut zip, 0);
+            zip.extend_from_slice(name);
+            let cd_size = zip.len() - cd_at;
+            push32(&mut zip, 0x06054b50);
+            push16(&mut zip, 0); push16(&mut zip, 0); push16(&mut zip, 1); push16(&mut zip, 1);
+            push32(&mut zip, cd_size as u32); push32(&mut zip, cd_at as u32); push16(&mut zip, 0);
+            zip
+        };
+        let (ext, out) = unzip_subtitle(&build(data.len() as u32)).unwrap();
+        assert_eq!(ext, "srt");
+        assert_eq!(out, data);
+        assert!(unzip_subtitle(&build(0xFFFF_FFFF)).is_err());
     }
 }
