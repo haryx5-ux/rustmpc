@@ -188,8 +188,29 @@ pub fn http_get(url: &str, max_bytes: usize) -> Result<(u32, Vec<u8>), String> {
     http_get_h(url, max_bytes, "")
 }
 
+/// True for an absolute https URL with a plain host name: no userinfo,
+/// no port, no whitespace or other characters. `http_get_h` always
+/// connects to the host on port 443, so anything else would be
+/// mis-parsed.
+fn is_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 /// Same, with extra request headers ("Name: value\r\n" lines).
 pub fn http_get_h(url: &str, max_bytes: usize, extra_headers: &str) -> Result<(u32, Vec<u8>), String> {
+    if !is_https_url(url) {
+        return Err("only https URLs with a plain host name are supported".into());
+    }
     let rest = url.strip_prefix("https://").ok_or("only https URLs are supported")?;
     let (host, object) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -292,7 +313,13 @@ fn parse_subdl(body: &str, file_tokens: &[String]) -> Vec<Candidate> {
             provider: "SubDL",
             lang: lang.to_ascii_lowercase(),
             release,
-            url: if url.starts_with("http") { url } else { format!("https://dl.subdl.com{url}") },
+            url: if is_https_url(&url) {
+                url
+            } else {
+                // Relative (or non-https) result: keep it on SubDL, never
+                // follow it to another host or scheme.
+                format!("https://dl.subdl.com/{}", url.trim_start_matches('/'))
+            },
             score,
         });
     }
@@ -349,8 +376,11 @@ fn parse_subcat_detail(html: &str, release: &str, langs: &[String], file_tokens:
             let hstart = at + hrel + 6;
             let Some(hend) = html[hstart..].find('"') else { continue };
             let href = html_unescape(&html[hstart..hstart + hend]);
-            let url = if href.starts_with("http") {
+            let url = if is_https_url(&href) {
                 href
+            } else if href.contains("://") {
+                // Absolute URL with another scheme or a broken host: skip.
+                continue;
             } else {
                 format!("https://www.subtitlecat.com{}", if href.starts_with('/') { href } else { format!("/{href}") })
             };
@@ -607,6 +637,29 @@ mod tests {
         assert_eq!(cands[0].lang, "en");
         assert_eq!(cands[0].url, "https://dl.subdl.com/subtitle/123-456.zip");
         assert!(cands[0].score > cands[1].score);
+    }
+
+    #[test]
+    fn https_url_validation_and_candidate_hosts() {
+        assert!(is_https_url("https://api.subdl.com/api/v1/subtitles?file_name=x"));
+        assert!(is_https_url("https://www.subtitlecat.com/subs/1/a.srt"));
+        assert!(!is_https_url("http://api.subdl.com/x"));
+        assert!(!is_https_url("https://user:pass@evil.example/x"));
+        assert!(!is_https_url("https://evil.example:8443/x"));
+        assert!(!is_https_url("https://evil.example@good.example/x"));
+        assert!(!is_https_url("https:///x"));
+        assert!(!is_https_url("https://good.example\\@evil.example/x"));
+        assert!(!is_https_url("https://good .example/x"));
+        // Non-https SubDL result stays on SubDL.
+        let body = r#"{"subtitles":[{"release_name":"X","lang":"EN","url":"http://evil.example/x.zip"}]}"#;
+        let cands = parse_subdl(body, &[]);
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].url.starts_with("https://dl.subdl.com/"), "{}", cands[0].url);
+        // SubtitleCat absolute hrefs with userinfo or http are skipped.
+        let detail = r#"<a id="download_en" href="https://user@evil.example/a.srt">EN</a>"#;
+        assert!(parse_subcat_detail(detail, "X", &["en".into()], &[]).is_empty());
+        let detail = r#"<a id="download_en" href="http://evil.example/a.srt">EN</a>"#;
+        assert!(parse_subcat_detail(detail, "X", &["en".into()], &[]).is_empty());
     }
 
     #[test]
